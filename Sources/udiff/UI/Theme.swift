@@ -47,6 +47,18 @@ enum UDiffTheme {
             : NSColor(red: 0.82, green: 0.60, blue: 0.05, alpha: 0.75)
     }
 
+    static let canvasBg = NSColor(name: nil) { appearance in
+        appearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
+            ? NSColor(white: 0.11, alpha: 1.0)
+            : NSColor(red: 0.95, green: 0.955, blue: 0.965, alpha: 1.0)
+    }
+
+    static let cardBorder = NSColor(name: nil) { appearance in
+        appearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
+            ? NSColor(white: 1.0, alpha: 0.12)
+            : NSColor(white: 0.0, alpha: 0.12)
+    }
+
     static let codeText = NSColor.textColor
     static let lineNumberText = NSColor.secondaryLabelColor
 

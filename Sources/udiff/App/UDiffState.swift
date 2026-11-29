@@ -27,6 +27,9 @@ final class DiffSession: Identifiable {
     var activeCommentTarget: CommentTarget?
     var commentDraftText: String = ""
     var highlightCache: [String: FileHighlightCache] = [:]
+    var highlightRevision: Int = 0
+    var expansionRevision: Int = 0
+    var commentRevision: Int = 0
     @ObservationIgnored private var displayItemsCache: [String: (contextLines: Int, items: [DisplayItem])] = [:]
     @ObservationIgnored private var inFlightHighlightIDs: Set<String> = []
     private var completionHandler: (@Sendable (IPCResponse) -> Void)?
@@ -57,9 +60,7 @@ final class DiffSession: Identifiable {
         self.highlightCache = [:]
         self.inFlightHighlightIDs = []
         HoverWordBroadcaster.shared.setHoveredWord(nil)
-        if let first = newDoc.files.first {
-            ensureHighlighted(for: first)
-        }
+        prehighlightAllFiles()
     }
 
     var selectedFile: FileDiff? {
@@ -88,6 +89,7 @@ final class DiffSession: Identifiable {
         } else {
             displayItemsCache.removeAll()
         }
+        expansionRevision += 1
     }
 
     func expand10(file: FileDiff, gapIndex: Int, direction: BlockExpansionDirection) {
@@ -174,6 +176,44 @@ final class DiffSession: Identifiable {
         expansionsByFile[file.id] = fileExpansions
     }
 
+    /// Pre-highlights all files in the document in parallel on background threads and applies
+    /// the result in a single UI update so scrolling never stalls waiting for lazy highlighting.
+    func prehighlightAllFiles() {
+        let targets = document.files.filter {
+            $0.language != .plainText
+                && highlightCache[$0.id] == nil
+                && !inFlightHighlightIDs.contains($0.id)
+        }
+        guard !targets.isEmpty else { return }
+        for f in targets { inFlightHighlightIDs.insert(f.id) }
+
+        let targetDocTitle = document.title
+        DispatchQueue.global(qos: .userInitiated).async {
+            final class ResultBox: @unchecked Sendable {
+                let lock = NSLock()
+                var map: [String: FileHighlightCache] = [:]
+            }
+            let box = ResultBox()
+
+            DispatchQueue.concurrentPerform(iterations: targets.count) { idx in
+                let file = targets[idx]
+                let cache = Self.computeHighlights(for: file)
+                box.lock.lock()
+                box.map[file.id] = cache
+                box.lock.unlock()
+            }
+
+            let finished = box.map
+            let ids = targets.map(\.id)
+            Task { @MainActor in
+                for id in ids { self.inFlightHighlightIDs.remove(id) }
+                guard self.document.title == targetDocTitle else { return }
+                self.highlightCache.merge(finished) { _, new in new }
+                self.highlightRevision += 1
+            }
+        }
+    }
+
     func ensureHighlighted(for file: FileDiff) {
         guard highlightCache[file.id] == nil,
               !inFlightHighlightIDs.contains(file.id),
@@ -181,54 +221,53 @@ final class DiffSession: Identifiable {
         inFlightHighlightIDs.insert(file.id)
 
         let fileID = file.id
-        let language = file.language
-        let oldLines = file.oldLines
-        let newLines = file.newLines
-        let rows = file.rows
-
-        Task.detached(priority: .userInitiated) {
-            var oldMap: [Int: [SyntaxToken]] = [:]
-            var newMap: [Int: [SyntaxToken]] = [:]
-
-            if let oldLines {
-                let highlighted = TreeSitterEngine.shared.highlightLines(oldLines, language: language)
-                for (idx, tokens) in highlighted.enumerated() where !tokens.isEmpty {
-                    oldMap[idx + 1] = tokens
-                }
-            } else {
-                // Fallback for standalone patches without full source: highlight present old rows together
-                let presentOld = rows.compactMap { row -> (Int, String)? in
-                    guard let ln = row.oldLineNumber, let text = row.oldText else { return nil }
-                    return (ln, text)
-                }
-                let highlighted = TreeSitterEngine.shared.highlightLines(presentOld.map(\.1), language: language)
-                for (i, tokens) in highlighted.enumerated() where !tokens.isEmpty {
-                    oldMap[presentOld[i].0] = tokens
-                }
-            }
-
-            if let newLines {
-                let highlighted = TreeSitterEngine.shared.highlightLines(newLines, language: language)
-                for (idx, tokens) in highlighted.enumerated() where !tokens.isEmpty {
-                    newMap[idx + 1] = tokens
-                }
-            } else {
-                let presentNew = rows.compactMap { row -> (Int, String)? in
-                    guard let ln = row.newLineNumber, let text = row.newText else { return nil }
-                    return (ln, text)
-                }
-                let highlighted = TreeSitterEngine.shared.highlightLines(presentNew.map(\.1), language: language)
-                for (i, tokens) in highlighted.enumerated() where !tokens.isEmpty {
-                    newMap[presentNew[i].0] = tokens
-                }
-            }
-
-            let result = FileHighlightCache(oldLineTokens: oldMap, newLineTokens: newMap)
-            await MainActor.run {
+        DispatchQueue.global(qos: .userInitiated).async {
+            let result = Self.computeHighlights(for: file)
+            Task { @MainActor in
                 self.inFlightHighlightIDs.remove(fileID)
                 self.highlightCache[fileID] = result
             }
         }
+    }
+
+    private nonisolated static func computeHighlights(for file: FileDiff) -> FileHighlightCache {
+        let language = file.language
+        var oldMap: [Int: [SyntaxToken]] = [:]
+        var newMap: [Int: [SyntaxToken]] = [:]
+
+        if let oldLines = file.oldLines {
+            let highlighted = TreeSitterEngine.shared.highlightLines(oldLines, language: language)
+            for (idx, tokens) in highlighted.enumerated() where !tokens.isEmpty {
+                oldMap[idx + 1] = tokens
+            }
+        } else {
+            let presentOld = file.rows.compactMap { row -> (Int, String)? in
+                guard let ln = row.oldLineNumber, let text = row.oldText else { return nil }
+                return (ln, text)
+            }
+            let highlighted = TreeSitterEngine.shared.highlightLines(presentOld.map(\.1), language: language)
+            for (i, tokens) in highlighted.enumerated() where !tokens.isEmpty {
+                oldMap[presentOld[i].0] = tokens
+            }
+        }
+
+        if let newLines = file.newLines {
+            let highlighted = TreeSitterEngine.shared.highlightLines(newLines, language: language)
+            for (idx, tokens) in highlighted.enumerated() where !tokens.isEmpty {
+                newMap[idx + 1] = tokens
+            }
+        } else {
+            let presentNew = file.rows.compactMap { row -> (Int, String)? in
+                guard let ln = row.newLineNumber, let text = row.newText else { return nil }
+                return (ln, text)
+            }
+            let highlighted = TreeSitterEngine.shared.highlightLines(presentNew.map(\.1), language: language)
+            for (i, tokens) in highlighted.enumerated() where !tokens.isEmpty {
+                newMap[presentNew[i].0] = tokens
+            }
+        }
+
+        return FileHighlightCache(oldLineTokens: oldMap, newLineTokens: newMap)
     }
 
     // MARK: - Inline Review Comments
@@ -241,6 +280,7 @@ final class DiffSession: Identifiable {
             codeSnippet: codeSnippet
         )
         commentDraftText = ""
+        commentRevision += 1
     }
 
     func saveDraftComment() {
@@ -258,15 +298,18 @@ final class DiffSession: Identifiable {
         comments.append(comment)
         activeCommentTarget = nil
         commentDraftText = ""
+        commentRevision += 1
     }
 
     func cancelDraftComment() {
         activeCommentTarget = nil
         commentDraftText = ""
+        commentRevision += 1
     }
 
     func deleteComment(id: UUID) {
         comments.removeAll { $0.id == id }
+        commentRevision += 1
     }
 
     func commentsForRow(filePath: String, oldLine: Int?, newLine: Int?) -> [ReviewComment] {
@@ -364,9 +407,7 @@ final class UDiffAppState {
                     )
                     self.sessions.append(session)
                     self.activeSessionID = session.id
-                    if let first = doc.files.first {
-                        session.ensureHighlighted(for: first)
-                    }
+                    session.prehighlightAllFiles()
                     if !waitForReview {
                         completion?(IPCResponse(ok: true))
                     }

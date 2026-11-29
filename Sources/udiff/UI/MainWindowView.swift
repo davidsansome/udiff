@@ -190,10 +190,13 @@ struct MainWindowView: View {
             .navigationSplitViewColumnWidth(min: 200, ideal: 240, max: 340)
         } detail: {
             if !session.document.files.isEmpty {
-                MultiFileDiffScrollView(
+                NativeDiffTableView(
                     session: session,
                     contextLines: session.contextLinesOverride ?? state.contextLines,
                     fontSize: state.fontSize,
+                    highlightRevision: session.highlightRevision,
+                    expansionRevision: session.expansionRevision,
+                    commentRevision: session.commentRevision,
                     scrollToFileID: $scrollToFileID
                 )
             } else {

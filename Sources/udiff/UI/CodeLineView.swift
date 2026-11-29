@@ -1,24 +1,67 @@
 import AppKit
+import CoreText
 import SwiftUI
 import UDiffCore
 
-/// Broadcasts hovered word changes directly to mounted `CodeLineNSView`s without triggering
-/// any SwiftUI view-tree re-evaluation or layout pass.
+/// Broadcasts hovered word changes directly to mounted `CodeLineNSView`s using a SINGLE
+/// window-level mouseMoved monitor — zero per-row `NSTrackingArea` allocations during scrolling
+/// and zero SwiftUI re-renders on mouse movement.
 @MainActor
 final class HoverWordBroadcaster {
     static let shared = HoverWordBroadcaster()
 
     private(set) var currentWord: String?
     private let views = NSHashTable<CodeLineNSView>.weakObjects()
+    private let rowViews = NSHashTable<CodeRowCellView>.weakObjects()
+    private var monitorInstalled = false
 
     private init() {}
 
     func register(_ view: CodeLineNSView) {
         views.add(view)
+        installMonitorIfNeeded()
     }
 
     func unregister(_ view: CodeLineNSView) {
         views.remove(view)
+    }
+
+    func registerRow(_ view: CodeRowCellView) {
+        rowViews.add(view)
+        installMonitorIfNeeded()
+    }
+
+    func unregisterRow(_ view: CodeRowCellView) {
+        rowViews.remove(view)
+    }
+
+    private func installMonitorIfNeeded() {
+        guard !monitorInstalled else { return }
+        monitorInstalled = true
+
+        NSEvent.addLocalMonitorForEvents(matching: [.mouseMoved, .mouseExited]) { [weak self] event in
+            guard let self else { return event }
+            if event.type == .mouseExited {
+                self.setHoveredWord(nil)
+                return event
+            }
+            guard let window = event.window,
+                  let contentView = window.contentView else {
+                self.setHoveredWord(nil)
+                return event
+            }
+            let loc = event.locationInWindow
+            if let hitRow = contentView.hitTest(loc) as? CodeRowCellView {
+                let word = hitRow.wordAtWindowPoint(loc)
+                self.setHoveredWord(word)
+            } else if let hit = contentView.hitTest(loc) as? CodeLineNSView {
+                let word = hit.wordAtWindowPoint(loc)
+                self.setHoveredWord(word)
+            } else if self.currentWord != nil {
+                self.setHoveredWord(nil)
+            }
+            return event
+        }
     }
 
     func setHoveredWord(_ word: String?) {
@@ -28,29 +71,52 @@ final class HoverWordBroadcaster {
         for view in views.allObjects {
             view.applyHoveredWord(word, previousWord: previous)
         }
+        for rowView in rowViews.allObjects {
+            rowView.applyHoveredWord(word)
+        }
     }
 }
 
-/// Cached font & monospaced character advance metrics (avoids measuring on every mouseMoved/draw).
+/// Cached font & CoreText metrics (avoids measuring on every draw or scroll frame).
 @MainActor
-private enum FontMetricsCache {
-    private static var cache: [CGFloat: (font: NSFont, advance: CGFloat, lineHeight: CGFloat)] = [:]
+enum FontMetricsCache {
+    struct Metrics {
+        let font: NSFont
+        let gutterFont: NSFont
+        let advance: CGFloat
+        let lineHeight: CGFloat
+        let baselineOffset: CGFloat
+    }
 
-    static func metrics(for fontSize: CGFloat) -> (font: NSFont, advance: CGFloat, lineHeight: CGFloat) {
+    private static var cache: [CGFloat: Metrics] = [:]
+
+    static func metrics(for fontSize: CGFloat) -> Metrics {
         if let hit = cache[fontSize] { return hit }
         let font = NSFont.monospacedSystemFont(ofSize: fontSize, weight: .regular)
+        let gutterFont = NSFont.monospacedSystemFont(ofSize: max(9, fontSize - 1.5), weight: .regular)
         let advance = ("M" as NSString).size(withAttributes: [.font: font]).width
         let lineHeight = ceil(fontSize * 1.55)
-        let entry = (font, advance, lineHeight)
+        let ascent = CTFontGetAscent(font as CTFont)
+        let descent = CTFontGetDescent(font as CTFont)
+        let textHeight = ascent + descent
+        // Distance from top of flipped view to baseline
+        let baselineOffset = floor((lineHeight - textHeight) / 2.0 + ascent)
+        let entry = Metrics(
+            font: font,
+            gutterFont: gutterFont,
+            advance: advance,
+            lineHeight: lineHeight,
+            baselineOffset: baselineOffset
+        )
         cache[fontSize] = entry
         return entry
     }
 }
 
 /// Lightweight native AppKit view for rendering a single monospaced code line with:
-/// - Cached Tree-sitter syntax-highlighted `NSAttributedString`
+/// - Cached CoreText `CTLine` for 120fps scrolling (zero `NSLayoutManager` allocations)
 /// - Intra-line diff background highlights
-/// - Zero-SwiftUI-overhead mouse-over word highlighting via `HoverWordBroadcaster`
+/// - Zero-tracking-area, zero-SwiftUI-overhead mouse-over word highlighting
 struct CodeLineView: NSViewRepresentable, Equatable {
     let text: String
     let tokens: [SyntaxToken]
@@ -66,12 +132,15 @@ struct CodeLineView: NSViewRepresentable, Equatable {
     }
 
     func makeNSView(context: Context) -> CodeLineNSView {
+        let t0 = CFAbsoluteTimeGetCurrent()
         let view = CodeLineNSView()
         view.clipsToBounds = true
+        ScrollProfiler.shared.recordMakeNSView((CFAbsoluteTimeGetCurrent() - t0) * 1000)
         return view
     }
 
     func updateNSView(_ nsView: CodeLineNSView, context: Context) {
+        let t0 = CFAbsoluteTimeGetCurrent()
         nsView.configure(
             text: text,
             tokens: tokens,
@@ -79,6 +148,7 @@ struct CodeLineView: NSViewRepresentable, Equatable {
             intralineColor: intralineColor,
             fontSize: fontSize
         )
+        ScrollProfiler.shared.recordUpdateNSView((CFAbsoluteTimeGetCurrent() - t0) * 1000)
     }
 }
 
@@ -92,14 +162,13 @@ final class CodeLineNSView: NSView {
     private var hoveredWord: String?
     private var hoveredMatches: [CharacterRange] = []
     private var fontSize: CGFloat = 11.0
-    private var trackingArea: NSTrackingArea?
 
-    // Cached attributed string for fast drawing
-    private var cachedAttributed: NSAttributedString?
-    private var cachedTextHeight: CGFloat = 0
+    // Cached CoreText line (much faster than NSAttributedString.draw / NSLayoutManager)
+    private var cachedCTLine: CTLine?
     private var cachedAppearanceName: NSAppearance.Name?
 
     override var isFlipped: Bool { true }
+    override var isOpaque: Bool { false }
 
     override var intrinsicContentSize: NSSize {
         let m = FontMetricsCache.metrics(for: fontSize)
@@ -121,7 +190,7 @@ final class CodeLineNSView: NSView {
 
     override func viewDidChangeEffectiveAppearance() {
         super.viewDidChangeEffectiveAppearance()
-        cachedAttributed = nil
+        cachedCTLine = nil
         needsDisplay = true
     }
 
@@ -143,7 +212,7 @@ final class CodeLineNSView: NSView {
             self.text = text
             self.hasTabs = text.contains("\t")
             self.expandedText = hasTabs ? text.replacingOccurrences(of: "\t", with: "    ") : text
-            if let word = hoveredWord {
+            if let word = hoveredWord, expandedText.contains(word) {
                 self.hoveredMatches = WordMatcher.occurrences(of: word, in: expandedText)
             } else {
                 self.hoveredMatches = []
@@ -155,12 +224,21 @@ final class CodeLineNSView: NSView {
         self.fontSize = fontSize
 
         if textChanged || tokensChanged || fontChanged {
-            self.cachedAttributed = nil
+            self.cachedCTLine = nil
         }
         if fontChanged {
             invalidateIntrinsicContentSize()
         }
         needsDisplay = true
+    }
+
+    func wordAtWindowPoint(_ windowPoint: NSPoint) -> String? {
+        let point = convert(windowPoint, from: nil)
+        let xOffset = point.x - 4.0
+        let advance = FontMetricsCache.metrics(for: fontSize).advance
+        guard xOffset >= 0, advance > 0 else { return nil }
+        let col = Int(floor(xOffset / advance))
+        return WordMatcher.word(atUTF16Offset: col, in: expandedText)
     }
 
     func applyHoveredWord(_ word: String?, previousWord: String?) {
@@ -173,42 +251,9 @@ final class CodeLineNSView: NSView {
             hoveredMatches = []
         }
 
-        // Only repaint this line if it previously showed or now shows a highlight!
         if hadMatches || !hoveredMatches.isEmpty {
             needsDisplay = true
         }
-    }
-
-    override func updateTrackingAreas() {
-        super.updateTrackingAreas()
-        if let trackingArea {
-            removeTrackingArea(trackingArea)
-        }
-        let area = NSTrackingArea(
-            rect: bounds,
-            options: [.mouseEnteredAndExited, .mouseMoved, .activeInKeyWindow, .inVisibleRect],
-            owner: self,
-            userInfo: nil
-        )
-        addTrackingArea(area)
-        self.trackingArea = area
-    }
-
-    override func mouseMoved(with event: NSEvent) {
-        let point = convert(event.locationInWindow, from: nil)
-        let xOffset = point.x - 4.0
-        let advance = FontMetricsCache.metrics(for: fontSize).advance
-        guard xOffset >= 0, advance > 0 else {
-            HoverWordBroadcaster.shared.setHoveredWord(nil)
-            return
-        }
-        let col = Int(floor(xOffset / advance))
-        let word = WordMatcher.word(atUTF16Offset: col, in: expandedText)
-        HoverWordBroadcaster.shared.setHoveredWord(word)
-    }
-
-    override func mouseExited(with event: NSEvent) {
-        HoverWordBroadcaster.shared.setHoveredWord(nil)
     }
 
     private func expandedOffset(for originalOffset: Int) -> Int {
@@ -222,11 +267,12 @@ final class CodeLineNSView: NSView {
         return clamped + extra
     }
 
-    private func ensureAttributedString() -> NSAttributedString {
+    private func ensureCTLine() -> CTLine {
         let currentAppearance = effectiveAppearance.name
-        if let cachedAttributed, cachedAppearanceName == currentAppearance {
-            return cachedAttributed
+        if let cachedCTLine, cachedAppearanceName == currentAppearance {
+            return cachedCTLine
         }
+        let t0 = CFAbsoluteTimeGetCurrent()
 
         let font = FontMetricsCache.metrics(for: fontSize).font
         let attributed = NSMutableAttributedString(
@@ -253,52 +299,62 @@ final class CodeLineNSView: NSView {
             }
         }
 
-        cachedAttributed = attributed
-        cachedTextHeight = attributed.size().height
+        let ctLine = CTLineCreateWithAttributedString(attributed)
+        cachedCTLine = ctLine
         cachedAppearanceName = currentAppearance
-        return attributed
+        ScrollProfiler.shared.recordCTLine((CFAbsoluteTimeGetCurrent() - t0) * 1000)
+        return ctLine
     }
 
     override func draw(_ dirtyRect: NSRect) {
-        guard !expandedText.isEmpty else { return }
+        guard !expandedText.isEmpty, let ctx = NSGraphicsContext.current?.cgContext else { return }
+        let t0 = CFAbsoluteTimeGetCurrent()
 
         let leftPadding: CGFloat = 4.0
-        let advance = FontMetricsCache.metrics(for: fontSize).advance
+        let m = FontMetricsCache.metrics(for: fontSize)
+        let advance = m.advance
         let lineHeight = bounds.height
 
-        // 1. Draw intra-line diff highlight backgrounds
+        // 1. Intra-line diff highlight backgrounds
         if !intralineHighlights.isEmpty {
-            intralineColor.setFill()
+            ctx.setFillColor(intralineColor.cgColor)
             for range in intralineHighlights {
                 let start = expandedOffset(for: range.location)
                 let end = expandedOffset(for: range.end)
                 let x = leftPadding + CGFloat(start) * advance
                 let w = CGFloat(max(0, end - start)) * advance
                 if w > 0 {
-                    let rect = NSRect(x: x, y: 1, width: w, height: max(1, lineHeight - 2))
-                    NSBezierPath(roundedRect: rect, xRadius: 2, yRadius: 2).fill()
+                    let rect = CGRect(x: x, y: 1, width: w, height: max(1, lineHeight - 2))
+                    let path = CGPath(roundedRect: rect, cornerWidth: 2, cornerHeight: 2, transform: nil)
+                    ctx.addPath(path)
+                    ctx.fillPath()
                 }
             }
         }
 
-        // 2. Draw hovered-word highlight pills (precomputed in applyHoveredWord)
+        // 2. Hovered-word highlight pills
         if !hoveredMatches.isEmpty {
-            UDiffTheme.hoveredWordBg.setFill()
-            UDiffTheme.hoveredWordBorder.setStroke()
+            ctx.setFillColor(UDiffTheme.hoveredWordBg.cgColor)
+            ctx.setStrokeColor(UDiffTheme.hoveredWordBorder.cgColor)
+            ctx.setLineWidth(0.75)
             for match in hoveredMatches {
                 let x = leftPadding + CGFloat(match.location) * advance
                 let w = CGFloat(match.length) * advance
-                let rect = NSRect(x: x - 1, y: 1, width: w + 2, height: max(1, lineHeight - 2))
-                let path = NSBezierPath(roundedRect: rect, xRadius: 3, yRadius: 3)
-                path.fill()
-                path.lineWidth = 0.75
-                path.stroke()
+                let rect = CGRect(x: x - 1, y: 1, width: w + 2, height: max(1, lineHeight - 2))
+                let path = CGPath(roundedRect: rect, cornerWidth: 3, cornerHeight: 3, transform: nil)
+                ctx.addPath(path)
+                ctx.drawPath(using: .fillStroke)
             }
         }
 
-        // 3. Draw cached syntax-highlighted attributed string
-        let attributed = ensureAttributedString()
-        let yOffset = max(0, (lineHeight - cachedTextHeight) / 2.0)
-        attributed.draw(at: NSPoint(x: leftPadding, y: yOffset))
+        // 3. Draw cached CoreText CTLine directly into CGContext (zero NSLayoutManager overhead)
+        let ctLine = ensureCTLine()
+        ctx.saveGState()
+        // NSView is flipped (y increases downward); flip text matrix so CoreText draws upright
+        ctx.textMatrix = CGAffineTransform(scaleX: 1.0, y: -1.0)
+        ctx.textPosition = CGPoint(x: leftPadding, y: m.baselineOffset)
+        CTLineDraw(ctLine, ctx)
+        ctx.restoreGState()
+        ScrollProfiler.shared.recordDraw((CFAbsoluteTimeGetCurrent() - t0) * 1000)
     }
 }

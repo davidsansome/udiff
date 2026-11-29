@@ -20,6 +20,7 @@ struct MultiFileDiffScrollView: View {
 
     @State private var viewportHeight: CGFloat = 600
     @State private var isProgrammaticScroll: Bool = false
+    @State private var lastFocusUpdateTime: CFAbsoluteTime = 0
 
     var body: some View {
         GeometryReader { outerGeo in
@@ -50,6 +51,7 @@ struct MultiFileDiffScrollView: View {
                 .coordinateSpace(name: "diffScrollSpace")
                 .background(Color(nsColor: .underPageBackgroundColor).opacity(0.45))
                 .onPreferenceChange(FileFramePreferenceKey.self) { frames in
+                    ScrollProfiler.shared.recordPrefChange()
                     guard !isProgrammaticScroll else { return }
                     updateDominantFile(frames: frames, viewportHeight: outerGeo.size.height)
                 }
@@ -78,6 +80,11 @@ struct MultiFileDiffScrollView: View {
 
     private func updateDominantFile(frames: [String: CGRect], viewportHeight: CGFloat) {
         guard viewportHeight > 0 else { return }
+        let now = CFAbsoluteTimeGetCurrent()
+        // Coalesce focus checks to ~10 Hz so fast 120Hz trackpad flicks don't churn the main thread
+        guard now - lastFocusUpdateTime >= 0.10 else { return }
+        lastFocusUpdateTime = now
+
         var bestID: String?
         var bestVisibleHeight: CGFloat = 0
 
@@ -93,6 +100,7 @@ struct MultiFileDiffScrollView: View {
         }
 
         if let bestID, session.selectedFileID != bestID {
+            ScrollProfiler.shared.recordFocusChange(bestID)
             session.selectedFileID = bestID
         }
     }
@@ -115,6 +123,7 @@ struct FileDiffSectionView: View {
     }
 
     var body: some View {
+        let _ = ScrollProfiler.shared.recordSectionBody()
         VStack(spacing: 0) {
             fileHeader
             Divider()
@@ -256,6 +265,7 @@ private struct DiffRowView: View {
     }
 
     var body: some View {
+        let _ = ScrollProfiler.shared.recordRowBody()
         VStack(spacing: 0) {
             HStack(spacing: 0) {
                 // LEFT PANE (OLD)
@@ -387,22 +397,18 @@ private struct DiffRowView: View {
     }
 }
 
-// MARK: - Lightweight Gutter Comment Button
+// MARK: - Lightweight Gutter Comment Button (zero per-row NSTrackingArea)
 
 private struct GutterCommentButton: View {
     let action: () -> Void
-    @State private var isHovered = false
 
     var body: some View {
         Button(action: action) {
-            Image(systemName: isHovered ? "plus.bubble.fill" : "plus")
-                .font(.system(size: isHovered ? 10 : 8.5, weight: .semibold))
-                .foregroundStyle(isHovered ? Color.accentColor : Color.secondary.opacity(0.22))
+            Image(systemName: "plus")
+                .font(.system(size: 8.5, weight: .semibold))
+                .foregroundStyle(Color.secondary.opacity(0.32))
         }
         .buttonStyle(.plain)
-        .onHover { hovering in
-            isHovered = hovering
-        }
     }
 }
 

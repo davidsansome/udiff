@@ -16,6 +16,9 @@ final class UDiffAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate 
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         NSApp.setActivationPolicy(.regular)
+        if ProcessInfo.processInfo.environment["UDIFF_SCROLL_PROFILE"] == "1" {
+            ScrollProfiler.shared.start()
+        }
         setupMenuBar()
         createAndShowMainWindow()
         startIPCServer()
@@ -68,6 +71,7 @@ final class UDiffAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate 
 
         let win = NSWindow(contentViewController: hosting)
         win.title = "udiff"
+        win.acceptsMouseMovedEvents = true
         win.styleMask = [.titled, .closable, .miniaturizable, .resizable]
         win.titlebarAppearsTransparent = false
         let screenFrame = NSScreen.main?.visibleFrame ?? NSRect(x: 0, y: 0, width: 1512, height: 940)
