@@ -1,0 +1,889 @@
+import Foundation
+import CryptoKit
+
+public enum DiffLoadError: LocalizedError, Sendable {
+    case gitFailed(command: String, stderr: String)
+    case fileNotFound(String)
+    case invalidRemoteURL(String)
+    case invalidArgument(String)
+    case networkError(String)
+    case emptyDiff(String)
+
+    public var errorDescription: String? {
+        switch self {
+        case .gitFailed(let cmd, let stderr):
+            return "Git command failed (`\(cmd)`): \(stderr)"
+        case .fileNotFound(let path):
+            return "File not found: \(path)"
+        case .invalidRemoteURL(let url):
+            return "Invalid remote repository URL: \(url)"
+        case .invalidArgument(let msg):
+            return "Invalid argument: \(msg)"
+        case .networkError(let msg):
+            return "Network error: \(msg)"
+        case .emptyDiff(let desc):
+            return "No diff changes found for \(desc)."
+        }
+    }
+}
+
+public enum DiffLoader {
+    private static let emptyTreeSHA = "4b825dc642cb6eb9a060e54bf8d69288fbee4904"
+    private static let remoteCacheLock = NSLock()
+
+    /// Resolves the actual `git` binary directly to bypass macOS's `/usr/bin/git` xcrun shim (~85ms/spawn → ~4ms/spawn).
+    private static let gitExecutableURL: URL = {
+        let candidates = [
+            "/opt/homebrew/bin/git",
+            "/usr/local/bin/git",
+            "/Applications/Xcode.app/Contents/Developer/usr/bin/git",
+            "/Library/Developer/CommandLineTools/usr/bin/git",
+            "/usr/bin/git"
+        ]
+        for path in candidates where FileManager.default.isExecutableFile(atPath: path) {
+            return URL(fileURLWithPath: path)
+        }
+        return URL(fileURLWithPath: "/usr/bin/git")
+    }()
+
+    public static func load(
+        source: DiffSourceSpec,
+        customTitle: String? = nil,
+        includeBranchContext: Bool = true
+    ) throws -> DiffDocument {
+        switch source {
+        case .gitLocal(let repoPath, let revSpec):
+            return try loadLocalGit(
+                repoPath: repoPath,
+                revSpec: revSpec,
+                customTitle: customTitle,
+                includeBranchContext: includeBranchContext
+            )
+        case .gitRemote(let url, let revSpec):
+            return try loadRemoteGit(
+                url: url,
+                revSpec: revSpec,
+                customTitle: customTitle,
+                includeBranchContext: includeBranchContext
+            )
+        case .patchFile(let path):
+            return try loadPatchFile(path: path, customTitle: customTitle)
+        case .rawDiff(let text, let title):
+            return buildFromRawDiff(text: text, title: customTitle ?? title, sourceDescription: title)
+        }
+    }
+
+    public static func loadPatchFile(path: String, customTitle: String? = nil) throws -> DiffDocument {
+        let expanded = (path as NSString).expandingTildeInPath
+        guard FileManager.default.fileExists(atPath: expanded) else {
+            throw DiffLoadError.fileNotFound(expanded)
+        }
+        let data = try Data(contentsOf: URL(fileURLWithPath: expanded))
+        let text = String(decoding: data, as: UTF8.self)
+        let filename = URL(fileURLWithPath: expanded).lastPathComponent
+        return buildFromRawDiff(
+            text: text,
+            title: customTitle ?? filename,
+            sourceDescription: expanded
+        )
+    }
+
+    public static func buildFromRawDiff(text: String, title: String, sourceDescription: String) -> DiffDocument {
+        let patches = UnifiedDiffParser.parse(text)
+        let files = patches.map { patch in
+            SideBySideBuilder.buildFileDiff(from: patch, oldLines: nil, newLines: nil)
+        }
+        return DiffDocument(
+            title: title,
+            subtitle: "\(files.count) file\(files.count == 1 ? "" : "s")",
+            sourceDescription: sourceDescription,
+            files: files
+        )
+    }
+
+    // MARK: - Validation (Prevents Git Argument Injection)
+
+    public static func validateRefToken(_ ref: String) throws {
+        let trimmed = ref.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmed.isEmpty {
+            throw DiffLoadError.invalidArgument("Empty git revision")
+        }
+        if trimmed.hasPrefix("-") || trimmed.hasPrefix("+") {
+            throw DiffLoadError.invalidArgument("Git revision must not start with '-' or '+': \(trimmed)")
+        }
+        let forbidden: [Character] = ["\0", "\n", "\r", ":", "*", "?", "[", " ", "\t"]
+        if trimmed.contains(where: { forbidden.contains($0) }) {
+            throw DiffLoadError.invalidArgument("Git revision contains invalid characters: \(trimmed)")
+        }
+    }
+
+    public static func validateRevSpec(_ revSpec: String) throws {
+        let trimmed = revSpec.trimmingCharacters(in: .whitespacesAndNewlines)
+        try validateRefToken(trimmed)
+        for part in extractRefs(from: trimmed) where !part.isEmpty {
+            try validateRefToken(part)
+        }
+    }
+
+    private static func validateRemoteURL(_ url: String) throws {
+        let trimmed = url.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, !trimmed.hasPrefix("-") else {
+            throw DiffLoadError.invalidRemoteURL(url)
+        }
+        guard trimmed.hasPrefix("https://") || trimmed.hasPrefix("http://")
+                || trimmed.hasPrefix("git@") || trimmed.hasPrefix("ssh://") else {
+            throw DiffLoadError.invalidRemoteURL(url)
+        }
+    }
+
+    // MARK: - Local Git Repository
+
+    public static func loadLocalGit(
+        repoPath: String,
+        revSpec: String?,
+        customTitle: String?,
+        includeBranchContext: Bool = true
+    ) throws -> DiffDocument {
+        let profile = ProcessInfo.processInfo.environment["UDIFF_PROFILE"] == "1"
+        var lastT = CFAbsoluteTimeGetCurrent()
+        func mark(_ label: String) {
+            guard profile else { return }
+            let now = CFAbsoluteTimeGetCurrent()
+            fputs(String(format: "[profile] %-28s %.1f ms\n", (label as NSString).utf8String!, (now - lastT) * 1000), stderr)
+            lastT = now
+        }
+
+        let expandedPath = (repoPath as NSString).expandingTildeInPath
+        // Fast-path repo root detection: if `.git` exists directly in expandedPath, skip `rev-parse --show-toplevel`!
+        let repoRoot: String
+        let directGit = URL(fileURLWithPath: expandedPath).appendingPathComponent(".git").path
+        if FileManager.default.fileExists(atPath: directGit) {
+            repoRoot = URL(fileURLWithPath: expandedPath).standardizedFileURL.path
+        } else {
+            repoRoot = try runGit(["rev-parse", "--show-toplevel"], cwd: expandedPath)
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+        mark("resolve toplevel")
+        let repoName = URL(fileURLWithPath: repoRoot).lastPathComponent
+
+        let trimmedRev = revSpec?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let effectiveRev: String? = (trimmedRev?.isEmpty == false) ? trimmedRev : nil
+        if let effectiveRev {
+            try validateRevSpec(effectiveRev)
+        }
+
+        let diffText: String
+        let oldRef: String?
+        let newRef: String? // nil means working tree
+        let displaySpec: String
+        let subtitle: String?
+        var resolvedSingleCommitSHA: String? = nil
+
+        let baseDiffFlags = [
+            "diff", "--no-color", "--no-ext-diff", "--no-textconv",
+            "--src-prefix=a/", "--dst-prefix=b/", "--find-renames"
+        ]
+
+        if let rev = effectiveRev {
+            if rev.contains("...") {
+                let parts = rev.components(separatedBy: "...")
+                let left = parts.first.flatMap { $0.isEmpty ? nil : $0 } ?? "HEAD"
+                let right = parts.count > 1 && !parts[1].isEmpty ? parts[1] : "HEAD"
+                try validateRefToken(left)
+                try validateRefToken(right)
+                let base = try runGit(["merge-base", "--end-of-options", left, right], cwd: repoRoot)
+                    .trimmingCharacters(in: .whitespacesAndNewlines)
+                diffText = try runGit(baseDiffFlags + ["--end-of-options", "\(base)..\(right)"], cwd: repoRoot)
+                oldRef = base
+                newRef = right
+                displaySpec = rev
+                subtitle = "\(repoName) · \(rev)"
+            } else if rev.contains("..") {
+                let parts = rev.components(separatedBy: "..")
+                let left = parts.first.flatMap { $0.isEmpty ? nil : $0 } ?? "HEAD"
+                let right = parts.count > 1 && !parts[1].isEmpty ? parts[1] : "HEAD"
+                try validateRefToken(left)
+                try validateRefToken(right)
+                diffText = try runGit(baseDiffFlags + ["--end-of-options", "\(left)..\(right)"], cwd: repoRoot)
+                oldRef = left
+                newRef = right
+                displaySpec = rev
+                subtitle = "\(repoName) · \(rev)"
+            } else {
+                // Single commit: fetch SHA, parent SHA, subject, and full patch in ONE `git show` call!
+                let showOut = try runGit(
+                    [
+                        "show", "--first-parent", "-m", "--root",
+                        "--no-color", "--no-ext-diff", "--no-textconv",
+                        "--src-prefix=a/", "--dst-prefix=b/", "--find-renames",
+                        "--format=%H%x1f%P%x1f%s%x1e",
+                        "--end-of-options", rev
+                    ],
+                    cwd: repoRoot
+                )
+                let (resolved, parent, subject, patchBody) = parseGitShowOutput(showOut)
+                diffText = patchBody
+                oldRef = parent
+                newRef = resolved
+                resolvedSingleCommitSHA = resolved
+                let shortSHA = String(resolved.prefix(8))
+                displaySpec = "\(shortSHA) \(subject)".trimmingCharacters(in: .whitespaces)
+                subtitle = "\(repoName) · \(shortSHA)"
+            }
+        } else {
+            let wtDiff = try runGit(baseDiffFlags + ["--end-of-options", "HEAD"], cwd: repoRoot)
+            if !wtDiff.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                diffText = wtDiff
+                oldRef = "HEAD"
+                newRef = nil
+                displaySpec = "Working Tree"
+                subtitle = "\(repoName) · uncommitted changes"
+            } else {
+                let showOut = try runGit(
+                    [
+                        "show", "--first-parent", "-m", "--root",
+                        "--no-color", "--no-ext-diff", "--no-textconv",
+                        "--src-prefix=a/", "--dst-prefix=b/", "--find-renames",
+                        "--format=%H%x1f%P%x1f%s%x1e",
+                        "--end-of-options", "HEAD"
+                    ],
+                    cwd: repoRoot
+                )
+                let (resolved, parent, subject, patchBody) = parseGitShowOutput(showOut)
+                diffText = patchBody
+                oldRef = parent
+                newRef = resolved
+                resolvedSingleCommitSHA = resolved
+                let shortSHA = String(resolved.prefix(8))
+                displaySpec = "\(shortSHA) \(subject)".trimmingCharacters(in: .whitespaces)
+                subtitle = "\(repoName) · HEAD (\(shortSHA))"
+            }
+        }
+
+        mark("git diff + rev-parse")
+        let patches = UnifiedDiffParser.parse(diffText)
+        mark("UnifiedDiffParser.parse")
+
+        // Batch-fetch all git blobs in a single `git cat-file --batch` subprocess
+        var blobSpecs: [String] = []
+        for patch in patches where patch.status != .binary {
+            if patch.status != .added, let oldRef, oldRef != emptyTreeSHA {
+                blobSpecs.append("\(oldRef):\(patch.oldPath)")
+            }
+            if patch.status != .deleted, let newRef, newRef != emptyTreeSHA {
+                blobSpecs.append("\(newRef):\(patch.newPath)")
+            }
+        }
+        // Run `git cat-file --batch` and `loadLinearBranchContext` in parallel!
+        let specsSnapshot = blobSpecs
+        final class ParallelBox: @unchecked Sendable {
+            var blobs: [String: [String]] = [:]
+            var branch: BranchCommitContext?
+        }
+        let parallelBox = ParallelBox()
+        let parallelGroup = DispatchGroup()
+
+        parallelGroup.enter()
+        DispatchQueue.global(qos: .userInitiated).async {
+            parallelBox.blobs = batchReadGitBlobs(specs: specsSnapshot, cwd: repoRoot)
+            parallelGroup.leave()
+        }
+
+        if includeBranchContext, let sha = resolvedSingleCommitSHA {
+            parallelGroup.enter()
+            DispatchQueue.global(qos: .userInitiated).async {
+                parallelBox.branch = loadLinearBranchContext(
+                    cwd: repoRoot,
+                    activeCommitSHA: sha,
+                    repoLocation: .local(repoRoot: repoRoot)
+                )
+                parallelGroup.leave()
+            }
+        }
+
+        parallelGroup.wait()
+        let blobCache = parallelBox.blobs
+        let branchContext = parallelBox.branch
+        mark("blobs (\(blobSpecs.count)) + branch")
+
+        let files = patches.map { patch -> FileDiff in
+            let oldLines: [String]?
+            if patch.status == .added || patch.status == .binary {
+                oldLines = nil
+            } else if let oldRef, oldRef != emptyTreeSHA {
+                oldLines = blobCache["\(oldRef):\(patch.oldPath)"]
+            } else {
+                oldLines = nil
+            }
+
+            let newLines: [String]?
+            if patch.status == .deleted || patch.status == .binary {
+                newLines = nil
+            } else if let newRef, newRef != emptyTreeSHA {
+                newLines = blobCache["\(newRef):\(patch.newPath)"]
+            } else {
+                let fullURL = URL(fileURLWithPath: repoRoot).appendingPathComponent(patch.newPath)
+                if let data = try? Data(contentsOf: fullURL) {
+                    newLines = splitLines(String(decoding: data, as: UTF8.self))
+                } else {
+                    newLines = nil
+                }
+            }
+
+            return SideBySideBuilder.buildFileDiff(from: patch, oldLines: oldLines, newLines: newLines)
+        }
+        mark("SideBySideBuilder")
+
+        return DiffDocument(
+            title: customTitle ?? displaySpec,
+            subtitle: subtitle,
+            sourceDescription: "\(repoRoot) (\(effectiveRev ?? "HEAD"))",
+            files: files,
+            branchContext: branchContext
+        )
+    }
+
+    // MARK: - Remote Git Repository / GitHub / GitLab URLs
+
+    public static func loadRemoteGit(
+        url rawURL: String,
+        revSpec: String?,
+        customTitle: String?,
+        includeBranchContext: Bool = true
+    ) throws -> DiffDocument {
+        try validateRemoteURL(rawURL)
+
+        // 1. Direct .diff / .patch URL
+        if rawURL.hasSuffix(".diff") || rawURL.hasSuffix(".patch") {
+            guard let url = URL(string: rawURL) else {
+                throw DiffLoadError.invalidRemoteURL(rawURL)
+            }
+            let text = try fetchURLText(url)
+            let doc = buildFromRawDiff(
+                text: text,
+                title: customTitle ?? url.lastPathComponent,
+                sourceDescription: rawURL
+            )
+            if doc.files.isEmpty {
+                throw DiffLoadError.emptyDiff(rawURL)
+            }
+            return doc
+        }
+
+        // 2. Parse GitHub / GitLab commit or compare URLs into (cloneURL, inferredRevSpec)
+        let (cloneURL, effectiveRev) = parseRemoteURL(rawURL, explicitRevSpec: revSpec)
+        try validateRemoteURL(cloneURL)
+        if let effectiveRev, !effectiveRev.isEmpty {
+            try validateRevSpec(effectiveRev)
+        }
+
+        // 3. Bare blobless clone/fetch into ~/Library/Caches/udiff/repos/<sha256>.git
+        let cacheBase = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first!
+            .appendingPathComponent("udiff/repos", isDirectory: true)
+        try FileManager.default.createDirectory(at: cacheBase, withIntermediateDirectories: true)
+
+        let digest = SHA256.hash(data: Data(cloneURL.utf8))
+        let repoHash = digest.prefix(8).map { String(format: "%02x", $0) }.joined()
+        let bareDir = cacheBase.appendingPathComponent("\(repoHash).git", isDirectory: true)
+
+        try ensureRemoteBareCache(cloneURL: cloneURL, bareDir: bareDir, cacheBase: cacheBase, revSpec: effectiveRev)
+
+        let targetRev = (effectiveRev?.isEmpty == false) ? effectiveRev! : "HEAD"
+        return try loadBareGit(
+            bareRepoPath: bareDir.path,
+            remoteURL: cloneURL,
+            displayRepoName: displayName(forRemoteURL: cloneURL),
+            revSpec: targetRev,
+            customTitle: customTitle,
+            sourceDescription: "\(cloneURL) (\(targetRev))",
+            includeBranchContext: includeBranchContext
+        )
+    }
+
+    private static func ensureRemoteBareCache(
+        cloneURL: String,
+        bareDir: URL,
+        cacheBase: URL,
+        revSpec: String?
+    ) throws {
+        remoteCacheLock.lock()
+        defer { remoteCacheLock.unlock() }
+
+        if !FileManager.default.fileExists(atPath: bareDir.path) {
+            let tmpDir = cacheBase.appendingPathComponent("tmp-\(UUID().uuidString).git", isDirectory: true)
+            do {
+                _ = try runGit(
+                    ["clone", "--bare", "--filter=blob:none", "--", cloneURL, tmpDir.path],
+                    cwd: cacheBase.path
+                )
+                // Configure fetch refspec so subsequent `git fetch` updates branches & tags
+                _ = try? runGit(
+                    ["config", "remote.origin.fetch", "+refs/heads/*:refs/heads/*"],
+                    cwd: tmpDir.path
+                )
+                try FileManager.default.moveItem(at: tmpDir, to: bareDir)
+            } catch {
+                try? FileManager.default.removeItem(at: tmpDir)
+                throw error
+            }
+        } else {
+            // Ensure refspec is configured for caches created earlier
+            _ = try? runGit(
+                ["config", "remote.origin.fetch", "+refs/heads/*:refs/heads/*"],
+                cwd: bareDir.path
+            )
+            _ = try? runGit(["fetch", "--prune", "--tags", "origin"], cwd: bareDir.path)
+        }
+
+        // Fetch specific refs/commits if not yet present locally (without --depth so history stays intact)
+        if let spec = revSpec {
+            let refsToFetch = extractRefs(from: spec)
+            for ref in refsToFetch where !ref.isEmpty && ref != "HEAD" {
+                try validateRefToken(ref)
+                if (try? runGit(["cat-file", "-e", "--end-of-options", "\(ref)^{commit}"], cwd: bareDir.path)) == nil {
+                    _ = try? runGit(["fetch", "origin", "--end-of-options", ref], cwd: bareDir.path)
+                }
+            }
+        }
+    }
+
+    private static func loadBareGit(
+        bareRepoPath: String,
+        remoteURL: String,
+        displayRepoName: String,
+        revSpec: String,
+        customTitle: String?,
+        sourceDescription: String,
+        includeBranchContext: Bool = true
+    ) throws -> DiffDocument {
+        try validateRevSpec(revSpec)
+
+        let baseDiffFlags = [
+            "diff", "--no-color", "--no-ext-diff", "--no-textconv",
+            "--src-prefix=a/", "--dst-prefix=b/", "--find-renames"
+        ]
+
+        let diffText: String
+        let oldRef: String
+        let newRef: String
+        let displayTitle: String
+        var resolvedSingleCommitSHA: String? = nil
+
+        if revSpec.contains("...") {
+            let parts = revSpec.components(separatedBy: "...")
+            let left = parts[0].isEmpty ? "HEAD" : parts[0]
+            let right = parts.count > 1 && !parts[1].isEmpty ? parts[1] : "HEAD"
+            try validateRefToken(left)
+            try validateRefToken(right)
+            let base = try runGit(["merge-base", "--end-of-options", left, right], cwd: bareRepoPath)
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            diffText = try runGit(baseDiffFlags + ["--end-of-options", "\(base)..\(right)"], cwd: bareRepoPath)
+            oldRef = base
+            newRef = right
+            displayTitle = "\(displayRepoName) \(revSpec)"
+        } else if revSpec.contains("..") {
+            let parts = revSpec.components(separatedBy: "..")
+            let left = parts[0].isEmpty ? "HEAD" : parts[0]
+            let right = parts.count > 1 && !parts[1].isEmpty ? parts[1] : "HEAD"
+            try validateRefToken(left)
+            try validateRefToken(right)
+            diffText = try runGit(baseDiffFlags + ["--end-of-options", "\(left)..\(right)"], cwd: bareRepoPath)
+            oldRef = left
+            newRef = right
+            displayTitle = "\(displayRepoName) \(revSpec)"
+        } else {
+            let resolved = try runGit(["rev-parse", "--verify", "--end-of-options", "\(revSpec)^{commit}"], cwd: bareRepoPath)
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            let parent = (try? runGit(["rev-parse", "--verify", "--end-of-options", "\(resolved)^"], cwd: bareRepoPath)
+                .trimmingCharacters(in: .whitespacesAndNewlines)) ?? emptyTreeSHA
+            diffText = try runGit(baseDiffFlags + ["--end-of-options", parent, resolved], cwd: bareRepoPath)
+            oldRef = parent
+            newRef = resolved
+            resolvedSingleCommitSHA = resolved
+            let shortSHA = String(resolved.prefix(8))
+            let subject = (try? runGit(["log", "-1", "--pretty=%s", "--end-of-options", resolved], cwd: bareRepoPath)
+                .trimmingCharacters(in: .whitespacesAndNewlines)) ?? ""
+            displayTitle = "\(shortSHA) \(subject)".trimmingCharacters(in: .whitespaces)
+        }
+
+        let patches = UnifiedDiffParser.parse(diffText)
+        var blobSpecs: [String] = []
+        for patch in patches where patch.status != .binary {
+            if patch.status != .added && oldRef != emptyTreeSHA {
+                blobSpecs.append("\(oldRef):\(patch.oldPath)")
+            }
+            if patch.status != .deleted && newRef != emptyTreeSHA {
+                blobSpecs.append("\(newRef):\(patch.newPath)")
+            }
+        }
+        let blobCache = batchReadGitBlobs(specs: blobSpecs, cwd: bareRepoPath)
+
+        let files = patches.map { patch -> FileDiff in
+            let oldLines = (patch.status == .added || patch.status == .binary || oldRef == emptyTreeSHA)
+                ? nil
+                : blobCache["\(oldRef):\(patch.oldPath)"]
+            let newLines = (patch.status == .deleted || patch.status == .binary || newRef == emptyTreeSHA)
+                ? nil
+                : blobCache["\(newRef):\(patch.newPath)"]
+            return SideBySideBuilder.buildFileDiff(from: patch, oldLines: oldLines, newLines: newLines)
+        }
+
+        let branchContext: BranchCommitContext?
+        if includeBranchContext, let sha = resolvedSingleCommitSHA {
+            branchContext = loadLinearBranchContext(
+                cwd: bareRepoPath,
+                activeCommitSHA: sha,
+                repoLocation: .remote(url: remoteURL)
+            )
+        } else {
+            branchContext = nil
+        }
+
+        return DiffDocument(
+            title: customTitle ?? displayTitle,
+            subtitle: "\(displayRepoName) · \(revSpec)",
+            sourceDescription: sourceDescription,
+            files: files,
+            branchContext: branchContext
+        )
+    }
+
+    private static func parseGitShowOutput(_ output: String) -> (sha: String, parent: String, subject: String, patchBody: String) {
+        if let sepIdx = output.firstIndex(of: "\u{1E}") {
+            let header = String(output[..<sepIdx]).trimmingCharacters(in: .whitespacesAndNewlines)
+            let body = String(output[output.index(after: sepIdx)...])
+            let fields = header.components(separatedBy: "\u{1F}")
+            let sha = fields.count > 0 ? fields[0] : ""
+            let parents = fields.count > 1 ? fields[1].split(separator: " ").map(String.init) : []
+            let parent = parents.first ?? emptyTreeSHA
+            let subject = fields.count > 2 ? fields[2] : ""
+            return (sha, parent, subject, body)
+        }
+        return ("", emptyTreeSHA, "", output)
+    }
+
+    /// Loads the linear (`--first-parent`) commit list around `activeCommitSHA` in ONE `git log` call.
+    public static func loadLinearBranchContext(
+        cwd: String,
+        activeCommitSHA: String,
+        repoLocation: GitRepoLocation,
+        limit: Int = 80
+    ) -> BranchCommitContext? {
+        // Single `git log` from HEAD (with %D decoration on the tip commit to extract branch name!)
+        let (headCommits, headBranch) = parseLinearLogWithBranch(ref: "HEAD", cwd: cwd, limit: limit)
+        if headCommits.contains(where: { $0.id == activeCommitSHA }) {
+            return BranchCommitContext(
+                repoLocation: repoLocation,
+                branchName: headBranch,
+                activeCommitSHA: activeCommitSHA,
+                commits: headCommits
+            )
+        }
+
+        let (commits, branchName) = parseLinearLogWithBranch(ref: activeCommitSHA, cwd: cwd, limit: limit)
+        guard !commits.isEmpty else { return nil }
+        return BranchCommitContext(
+            repoLocation: repoLocation,
+            branchName: branchName,
+            activeCommitSHA: activeCommitSHA,
+            commits: commits
+        )
+    }
+
+    private static func parseLinearLogWithBranch(ref: String, cwd: String, limit: Int) -> ([CommitInfo], String?) {
+        guard let output = try? runGit(
+            ["log", "--first-parent", "-n", "\(limit)", "--format=%H%x1f%h%x1f%s%x1f%D", "--end-of-options", ref],
+            cwd: cwd
+        ) else {
+            return ([], nil)
+        }
+
+        var commits: [CommitInfo] = []
+        var detectedBranch: String?
+        for rawLine in output.components(separatedBy: "\n") {
+            let line = rawLine.trimmingCharacters(in: .newlines)
+            guard !line.isEmpty else { continue }
+            let fields = line.components(separatedBy: "\u{1F}")
+            guard fields.count >= 3 else { continue }
+            if detectedBranch == nil && fields.count >= 4 {
+                let deco = fields[3]
+                if let arrow = deco.range(of: "HEAD -> ") {
+                    let after = deco[arrow.upperBound...]
+                    let name = after.split(separator: ",").first.map { String($0).trimmingCharacters(in: .whitespaces) }
+                    if let name, !name.isEmpty { detectedBranch = name }
+                }
+            }
+            commits.append(CommitInfo(
+                id: fields[0],
+                shortHash: fields[1],
+                subject: fields[2]
+            ))
+        }
+        return (commits, detectedBranch)
+    }
+
+    public static func parseRemoteURL(_ rawURL: String, explicitRevSpec: String?) -> (cloneURL: String, revSpec: String?) {
+        guard let url = URL(string: rawURL),
+              let host = url.host?.lowercased(),
+              (host == "github.com" || host == "gitlab.com") else {
+            return (rawURL, explicitRevSpec)
+        }
+
+        let parts = url.pathComponents.filter { $0 != "/" }
+
+        // GitLab uses `/group/.../repo/-/commit/<sha>` or `/-/compare/<range>`
+        if let dashIdx = parts.firstIndex(of: "-"), dashIdx >= 2, dashIdx + 2 < parts.count {
+            let repoSlug = parts[0..<dashIdx].joined(separator: "/")
+            let kind = parts[dashIdx + 1]
+            let clone = "https://\(host)/\(repoSlug).git"
+            if kind == "commit" {
+                return (clone, explicitRevSpec ?? parts[dashIdx + 2])
+            }
+            if kind == "compare" {
+                let range = parts[(dashIdx + 2)...].joined(separator: "/")
+                return (clone, explicitRevSpec ?? range)
+            }
+        }
+
+        // GitHub uses `/owner/repo/commit/<sha>` or `/owner/repo/compare/<range>`
+        if parts.count >= 4 {
+            let owner = parts[0]
+            let repo = parts[1]
+            let kind = parts[2]
+            let clone = "https://\(host)/\(owner)/\(repo).git"
+            if kind == "commit" {
+                return (clone, explicitRevSpec ?? parts[3])
+            }
+            if kind == "compare" {
+                let range = parts.dropFirst(3).joined(separator: "/")
+                return (clone, explicitRevSpec ?? range)
+            }
+        }
+
+        return (rawURL, explicitRevSpec)
+    }
+
+    private static func extractRefs(from revSpec: String) -> [String] {
+        if revSpec.contains("...") {
+            return revSpec.components(separatedBy: "...")
+        }
+        if revSpec.contains("..") {
+            return revSpec.components(separatedBy: "..")
+        }
+        return [revSpec]
+    }
+
+    private static func displayName(forRemoteURL rawURL: String) -> String {
+        let cleaned = rawURL.hasSuffix(".git") ? String(rawURL.dropLast(4)) : rawURL
+        let comps = cleaned.split(separator: "/")
+        if comps.count >= 2 {
+            return "\(comps[comps.count - 2])/\(comps[comps.count - 1])"
+        }
+        return cleaned
+    }
+
+    private static func fetchURLText(_ url: URL) throws -> String {
+        let semaphore = DispatchSemaphore(value: 0)
+        final class Box: @unchecked Sendable {
+            var data: Data?
+            var response: URLResponse?
+            var error: Error?
+        }
+        let box = Box()
+        URLSession.shared.dataTask(with: url) { data, response, error in
+            box.data = data
+            box.response = response
+            box.error = error
+            semaphore.signal()
+        }.resume()
+        semaphore.wait()
+        if let error = box.error {
+            throw DiffLoadError.networkError(error.localizedDescription)
+        }
+        if let http = box.response as? HTTPURLResponse, !(200...299).contains(http.statusCode) {
+            throw DiffLoadError.networkError("HTTP \(http.statusCode) while fetching \(url.absoluteString)")
+        }
+        guard let data = box.data else {
+            throw DiffLoadError.networkError("No data received from \(url.absoluteString)")
+        }
+        return String(decoding: data, as: UTF8.self)
+    }
+
+    // MARK: - Git Subprocess Helpers
+
+    /// Fetches all requested `<rev>:<path>` blobs in a single `git cat-file --batch` subprocess.
+    private static func batchReadGitBlobs(specs: [String], cwd: String) -> [String: [String]] {
+        guard !specs.isEmpty else { return [:] }
+        // Deduplicate while preserving order
+        var seen = Set<String>()
+        let uniqueSpecs = specs.filter { seen.insert($0).inserted }
+
+        let process = Process()
+        process.executableURL = gitExecutableURL
+        process.arguments = [
+            "-c", "core.quotePath=false",
+            "-c", "core.fsmonitor=false",
+            "cat-file", "--batch"
+        ]
+        process.currentDirectoryURL = URL(fileURLWithPath: cwd)
+
+        let allowedGitEnv: Set<String> = ["GIT_SSH", "GIT_SSH_COMMAND", "GIT_ASKPASS", "GIT_SSL_CAINFO", "GIT_SSL_CAPATH"]
+        var env = ProcessInfo.processInfo.environment.filter { key, _ in
+            !key.hasPrefix("GIT_") || allowedGitEnv.contains(key)
+        }
+        env["GIT_TERMINAL_PROMPT"] = "0"
+        process.environment = env
+
+        let inPipe = Pipe()
+        let outPipe = Pipe()
+        let errPipe = Pipe()
+        process.standardInput = inPipe
+        process.standardOutput = outPipe
+        process.standardError = errPipe
+
+        let exitSemaphore = DispatchSemaphore(value: 0)
+        process.terminationHandler = { _ in
+            exitSemaphore.signal()
+        }
+
+        do {
+            try process.run()
+        } catch {
+            return [:]
+        }
+
+        let inputData = Data((uniqueSpecs.joined(separator: "\n") + "\n").utf8)
+        final class DataBox: @unchecked Sendable { var data = Data() }
+        let outBox = DataBox()
+
+        let group = DispatchGroup()
+        group.enter()
+        DispatchQueue.global(qos: .userInitiated).async {
+            try? inPipe.fileHandleForWriting.write(contentsOf: inputData)
+            try? inPipe.fileHandleForWriting.close()
+            group.leave()
+        }
+        group.enter()
+        DispatchQueue.global(qos: .userInitiated).async {
+            outBox.data = outPipe.fileHandleForReading.readDataToEndOfFile()
+            group.leave()
+        }
+        group.enter()
+        DispatchQueue.global(qos: .userInitiated).async {
+            _ = errPipe.fileHandleForReading.readDataToEndOfFile()
+            group.leave()
+        }
+
+        group.wait()
+        exitSemaphore.wait()
+
+        // Parse git cat-file --batch output:
+        //   <oid> <type> <size>\n<contents>\n
+        // or:
+        //   <spec> missing\n
+        var result: [String: [String]] = [:]
+        let bytes = Array(outBox.data)
+        var cursor = 0
+        for spec in uniqueSpecs {
+            guard cursor < bytes.count else { break }
+            // Find end of header line
+            var lineEnd = cursor
+            while lineEnd < bytes.count && bytes[lineEnd] != 0x0A {
+                lineEnd += 1
+            }
+            let header = String(decoding: bytes[cursor..<lineEnd], as: UTF8.self)
+            cursor = min(bytes.count, lineEnd + 1)
+
+            if header.hasSuffix(" missing") || header.hasSuffix(" ambiguous") {
+                continue
+            }
+            let parts = header.split(separator: " ")
+            guard parts.count >= 3, let size = Int(parts[2]), size >= 0 else {
+                break
+            }
+            let contentEnd = min(bytes.count, cursor + size)
+            if parts[1] == "blob" {
+                let text = String(decoding: bytes[cursor..<contentEnd], as: UTF8.self)
+                result[spec] = splitLines(text)
+            }
+            cursor = min(bytes.count, contentEnd + 1) // skip trailing \n
+        }
+        return result
+    }
+
+    private static func splitLines(_ text: String) -> [String] {
+        let normalized = text
+            .replacingOccurrences(of: "\r\n", with: "\n")
+            .replacingOccurrences(of: "\r", with: "\n")
+        var lines = normalized.components(separatedBy: "\n")
+        if lines.last == "" {
+            lines.removeLast()
+        }
+        return lines
+    }
+
+    public static func runGit(_ arguments: [String], cwd: String) throws -> String {
+        let process = Process()
+        process.executableURL = gitExecutableURL
+        process.arguments = [
+            "-c", "core.quotePath=false",
+            "-c", "core.fsmonitor=false",
+            "-c", "log.showSignature=false"
+        ] + arguments
+        process.currentDirectoryURL = URL(fileURLWithPath: cwd)
+
+        let outPipe = Pipe()
+        let errPipe = Pipe()
+        process.standardOutput = outPipe
+        process.standardError = errPipe
+
+        // Isolate git environment: strip GIT_* vars except safe SSH/auth/proxy allowlist
+        let allowedGitEnv: Set<String> = ["GIT_SSH", "GIT_SSH_COMMAND", "GIT_ASKPASS", "GIT_SSL_CAINFO", "GIT_SSL_CAPATH"]
+        var env = ProcessInfo.processInfo.environment.filter { key, _ in
+            !key.hasPrefix("GIT_") || allowedGitEnv.contains(key)
+        }
+        env["GIT_TERMINAL_PROMPT"] = "0"
+        if env["GIT_SSH_COMMAND"] == nil {
+            env["GIT_SSH_COMMAND"] = "ssh -oBatchMode=yes"
+        }
+        process.environment = env
+
+        let exitSemaphore = DispatchSemaphore(value: 0)
+        process.terminationHandler = { _ in
+            exitSemaphore.signal()
+        }
+
+        try process.run()
+
+        // Read both pipes concurrently to avoid deadlock on large diffs
+        final class DataBox: @unchecked Sendable { var data = Data() }
+        let outBox = DataBox()
+        let errBox = DataBox()
+
+        let group = DispatchGroup()
+        group.enter()
+        DispatchQueue.global(qos: .userInitiated).async {
+            outBox.data = outPipe.fileHandleForReading.readDataToEndOfFile()
+            group.leave()
+        }
+        group.enter()
+        DispatchQueue.global(qos: .userInitiated).async {
+            errBox.data = errPipe.fileHandleForReading.readDataToEndOfFile()
+            group.leave()
+        }
+
+        group.wait()
+        exitSemaphore.wait()
+
+        let stdout = String(decoding: outBox.data, as: UTF8.self)
+        let stderr = String(decoding: errBox.data, as: UTF8.self)
+
+        if process.terminationStatus != 0 {
+            throw DiffLoadError.gitFailed(
+                command: "git " + arguments.joined(separator: " "),
+                stderr: stderr.trimmingCharacters(in: .whitespacesAndNewlines)
+            )
+        }
+        return stdout
+    }
+}

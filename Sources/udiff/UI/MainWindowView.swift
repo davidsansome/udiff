@@ -1,0 +1,588 @@
+import AppKit
+import SwiftUI
+import UniformTypeIdentifiers
+import UDiffCore
+
+struct MainWindowView: View {
+    @Bindable var state: UDiffAppState
+    @State private var showSettingsPopover = false
+    @State private var copiedBanner = false
+    @State private var scrollToFileID: String?
+
+    var body: some View {
+        VStack(spacing: 0) {
+            if state.sessions.count > 1 {
+                sessionTabBar
+                Divider()
+            }
+
+            if let session = state.activeSession {
+                sessionWorkspace(session: session)
+            } else {
+                emptyState
+            }
+        }
+        .frame(minWidth: 960, minHeight: 620)
+        .toolbar {
+            ToolbarItemGroup(placement: .navigation) {
+                Button {
+                    state.showOpenSheet = true
+                } label: {
+                    Label("Open…", systemImage: "folder.badge.plus")
+                }
+                .help("Open a local repo, remote repo, or .diff/.patch file (⌘O)")
+                .keyboardShortcut("o", modifiers: .command)
+            }
+
+            ToolbarItemGroup(placement: .primaryAction) {
+                Button {
+                    showSettingsPopover.toggle()
+                } label: {
+                    let effectiveContext = state.activeSession?.contextLinesOverride ?? state.contextLines
+                    Label("Context: \(effectiveContext)", systemImage: "slider.horizontal.3")
+                }
+                .popover(isPresented: $showSettingsPopover) {
+                    SettingsPopoverView(state: state)
+                }
+
+                if let session = state.activeSession {
+                    Button {
+                        let md = session.buildReviewResult(status: "copied").toMarkdown()
+                        NSPasteboard.general.clearContents()
+                        NSPasteboard.general.setString(md, forType: .string)
+                        copiedBanner = true
+                        DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) {
+                            copiedBanner = false
+                        }
+                    } label: {
+                        Label(
+                            copiedBanner ? "Copied!" : "Copy Review (\(session.comments.count))",
+                            systemImage: copiedBanner ? "checkmark" : "doc.on.clipboard"
+                        )
+                    }
+                    .help("Copy inline review comments as Markdown")
+
+                    if session.isReviewRequested {
+                        Button {
+                            state.submitReview(for: session)
+                        } label: {
+                            Label("Submit Review (\(session.comments.count))", systemImage: "paperplane.fill")
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .help("Send inline review comments back to the waiting CLI / agent")
+                    }
+                }
+            }
+        }
+        .sheet(isPresented: $state.showOpenSheet) {
+            OpenDiffSheet(state: state)
+        }
+        .alert("Unable to Load Diff", isPresented: Binding(
+            get: { state.errorMessage != nil },
+            set: { if !$0 { state.errorMessage = nil } }
+        )) {
+            Button("OK") { state.errorMessage = nil }
+        } message: {
+            Text(state.errorMessage ?? "")
+        }
+        .onDrop(of: [.fileURL], isTargeted: nil) { providers in
+            handleFileDrop(providers: providers)
+        }
+        .overlay {
+            if state.isLoading {
+                ProgressView("Loading diff…")
+                    .padding(20)
+                    .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 12))
+            }
+        }
+    }
+
+    private var sessionTabBar: some View {
+        ScrollView(.horizontal, showsIndicators: false) {
+            HStack(spacing: 4) {
+                ForEach(state.sessions) { session in
+                    let isActive = session.id == state.activeSession?.id
+                    HStack(spacing: 6) {
+                        if session.isReviewRequested {
+                            Circle()
+                                .fill(Color.accentColor)
+                                .frame(width: 6, height: 6)
+                        }
+                        Text(session.document.title)
+                            .font(.system(size: 11.5, weight: isActive ? .semibold : .regular))
+                            .lineLimit(1)
+                        Button {
+                            state.closeSession(session)
+                        } label: {
+                            Image(systemName: "xmark")
+                                .font(.system(size: 9, weight: .bold))
+                                .foregroundStyle(.secondary)
+                        }
+                        .buttonStyle(.plain)
+                    }
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 5)
+                    .background(
+                        isActive ? Color.accentColor.opacity(0.16) : Color.clear,
+                        in: RoundedRectangle(cornerRadius: 6)
+                    )
+                    .contentShape(Rectangle())
+                    .onTapGesture {
+                        state.activeSessionID = session.id
+                    }
+                }
+            }
+            .padding(.horizontal, 8)
+            .padding(.vertical, 4)
+        }
+        .background(Color(nsColor: .windowBackgroundColor))
+    }
+
+    @ViewBuilder
+    private func sessionWorkspace(session: DiffSession) -> some View {
+        NavigationSplitView {
+            VStack(alignment: .leading, spacing: 0) {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(session.document.title)
+                        .font(.system(size: 13, weight: .semibold))
+                        .lineLimit(2)
+                    if let subtitle = session.document.subtitle {
+                        Text(subtitle)
+                            .font(.system(size: 11))
+                            .foregroundStyle(.secondary)
+                            .lineLimit(1)
+                    }
+                    HStack(spacing: 8) {
+                        Text("\(session.document.files.count) file\(session.document.files.count == 1 ? "" : "s")")
+                            .font(.system(size: 11))
+                            .foregroundStyle(.secondary)
+                        Text("+\(session.document.totalAdded)")
+                            .font(.system(size: 11, weight: .semibold, design: .monospaced))
+                            .foregroundStyle(.green)
+                        Text("-\(session.document.totalDeleted)")
+                            .font(.system(size: 11, weight: .semibold, design: .monospaced))
+                            .foregroundStyle(.red)
+                    }
+                    .padding(.top, 2)
+                }
+                .padding(.horizontal, 12)
+                .padding(.vertical, 10)
+
+                Divider()
+
+                if let branch = session.document.branchContext, !branch.commits.isEmpty {
+                    VSplitView {
+                        filesSidebarList(session: session)
+                            .frame(minHeight: 140)
+
+                        BranchCommitsPane(
+                            branch: branch,
+                            onSelectCommit: { sha in
+                                state.selectCommit(in: session, commitSHA: sha)
+                            }
+                        )
+                        .frame(minHeight: 160)
+                    }
+                } else {
+                    filesSidebarList(session: session)
+                }
+            }
+            .navigationSplitViewColumnWidth(min: 200, ideal: 240, max: 340)
+        } detail: {
+            if !session.document.files.isEmpty {
+                MultiFileDiffScrollView(
+                    session: session,
+                    contextLines: session.contextLinesOverride ?? state.contextLines,
+                    fontSize: state.fontSize,
+                    scrollToFileID: $scrollToFileID
+                )
+            } else {
+                ContentUnavailableView(
+                    "Empty Diff",
+                    systemImage: "doc.text.magnifyingglass",
+                    description: Text("No changed files in this diff.")
+                )
+            }
+        }
+    }
+
+    private func filesSidebarList(session: DiffSession) -> some View {
+        List(session.document.files, selection: Binding(
+            get: { session.selectedFileID },
+            set: { newID in
+                if let newID, newID != session.selectedFileID {
+                    session.selectedFileID = newID
+                    scrollToFileID = newID
+                }
+            }
+        )) { file in
+            HStack(spacing: 8) {
+                StatusBadge(status: file.status)
+                VStack(alignment: .leading, spacing: 1) {
+                    Text(URL(fileURLWithPath: file.newPath).lastPathComponent)
+                        .font(.system(size: 12, weight: .medium))
+                        .lineLimit(1)
+                    let dir = URL(fileURLWithPath: file.newPath).deletingLastPathComponent().path
+                    if !dir.isEmpty && dir != "." && dir != "/" {
+                        Text(dir)
+                            .font(.system(size: 10.5))
+                            .foregroundStyle(.secondary)
+                            .lineLimit(1)
+                            .truncationMode(.head)
+                    }
+                }
+                Spacer()
+                let cCount = session.commentCount(for: file)
+                if cCount > 0 {
+                    Label("\(cCount)", systemImage: "bubble.left.fill")
+                        .font(.system(size: 10, weight: .semibold))
+                        .foregroundStyle(Color.accentColor)
+                }
+            }
+            .tag(file.id)
+            .contentShape(Rectangle())
+            .onTapGesture {
+                session.selectedFileID = file.id
+                scrollToFileID = file.id
+            }
+        }
+        .listStyle(.sidebar)
+    }
+
+    private var emptyState: some View {
+        VStack(spacing: 16) {
+            Image(systemName: "rectangle.split.2x1")
+                .font(.system(size: 44, weight: .light))
+                .foregroundStyle(.secondary)
+
+            Text("udiff")
+                .font(.system(size: 24, weight: .semibold))
+
+            Text("Lightweight native macOS side-by-side diff viewer.\nOpen a git commit/range, remote repo, or drop a .diff / .patch file here.")
+                .font(.system(size: 13))
+                .foregroundStyle(.secondary)
+                .multilineTextAlignment(.center)
+                .frame(maxWidth: 420)
+
+            HStack(spacing: 12) {
+                Button("Open Git Repo / Patch…") {
+                    state.showOpenSheet = true
+                }
+                .buttonStyle(.borderedProminent)
+
+                Button("Open .patch / .diff File…") {
+                    openPatchFilePanel()
+                }
+                .buttonStyle(.bordered)
+            }
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+    }
+
+    private func openPatchFilePanel() {
+        let panel = NSOpenPanel()
+        panel.canChooseFiles = true
+        panel.canChooseDirectories = false
+        panel.allowsMultipleSelection = false
+        panel.allowedContentTypes = [.plainText, .data]
+        panel.message = "Select a .diff or .patch file"
+        if panel.runModal() == .OK, let url = panel.url {
+            state.open(source: .patchFile(path: url.path))
+        }
+    }
+
+    private func handleFileDrop(providers: [NSItemProvider]) -> Bool {
+        for provider in providers {
+            if provider.hasItemConformingToTypeIdentifier(UTType.fileURL.identifier) {
+                provider.loadItem(forTypeIdentifier: UTType.fileURL.identifier, options: nil) { item, _ in
+                    guard let data = item as? Data,
+                          let url = URL(dataRepresentation: data, relativeTo: nil) else { return }
+                    Task { @MainActor in
+                        var isDir: ObjCBool = false
+                        if FileManager.default.fileExists(atPath: url.path, isDirectory: &isDir), isDir.boolValue {
+                            state.open(source: .gitLocal(repoPath: url.path, revSpec: nil))
+                        } else {
+                            state.open(source: .patchFile(path: url.path))
+                        }
+                    }
+                }
+                return true
+            }
+        }
+        return false
+    }
+}
+
+// MARK: - Linear Branch Commits Sidebar Pane
+
+private struct BranchCommitsPane: View {
+    let branch: BranchCommitContext
+    let onSelectCommit: (String) -> Void
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            HStack(spacing: 6) {
+                Image(systemName: "arrow.triangle.branch")
+                    .font(.system(size: 10.5, weight: .semibold))
+                    .foregroundStyle(.secondary)
+                Text(branch.branchName ?? "Commits")
+                    .font(.system(size: 11, weight: .semibold))
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+                Spacer()
+                Text("\(branch.commits.count)")
+                    .font(.system(size: 10, design: .monospaced))
+                    .foregroundStyle(.tertiary)
+            }
+            .padding(.horizontal, 12)
+            .padding(.vertical, 6)
+            .background(Color(nsColor: .windowBackgroundColor).opacity(0.6))
+
+            Divider()
+
+            ScrollViewReader { proxy in
+                ScrollView(.vertical) {
+                    LazyVStack(alignment: .leading, spacing: 2) {
+                        ForEach(Array(branch.commits.enumerated()), id: \.element.id) { index, commit in
+                            let isActive = commit.id == branch.activeCommitSHA
+                            let isFirst = index == 0
+                            let isLast = index == branch.commits.count - 1
+
+                            CommitSidebarRow(
+                                commit: commit,
+                                isActive: isActive,
+                                isFirst: isFirst,
+                                isLast: isLast
+                            )
+                            .id(commit.id)
+                            .contentShape(Rectangle())
+                            .onTapGesture {
+                                onSelectCommit(commit.id)
+                            }
+                        }
+                    }
+                    .padding(.vertical, 6)
+                    .padding(.horizontal, 6)
+                }
+                .onAppear {
+                    proxy.scrollTo(branch.activeCommitSHA, anchor: .center)
+                }
+                .onChange(of: branch.activeCommitSHA) { _, newSHA in
+                    withAnimation(.easeInOut(duration: 0.2)) {
+                        proxy.scrollTo(newSHA, anchor: .center)
+                    }
+                }
+            }
+        }
+    }
+}
+
+private struct CommitSidebarRow: View {
+    let commit: CommitInfo
+    let isActive: Bool
+    let isFirst: Bool
+    let isLast: Bool
+
+    @State private var isHovered = false
+
+    var body: some View {
+        HStack(spacing: 8) {
+            // Subtle linear branch rail + node dot
+            ZStack {
+                VStack(spacing: 0) {
+                    Rectangle()
+                        .fill(isFirst ? Color.clear : Color.secondary.opacity(0.28))
+                        .frame(width: 1.5)
+                    Rectangle()
+                        .fill(isLast ? Color.clear : Color.secondary.opacity(0.28))
+                        .frame(width: 1.5)
+                }
+                Circle()
+                    .fill(isActive ? Color.accentColor : Color.secondary.opacity(0.55))
+                    .frame(width: isActive ? 8 : 5.5, height: isActive ? 8 : 5.5)
+                    .overlay(
+                        Circle()
+                            .stroke(Color(nsColor: .windowBackgroundColor), lineWidth: isActive ? 1.5 : 0)
+                    )
+            }
+            .frame(width: 12)
+
+            VStack(alignment: .leading, spacing: 2) {
+                Text(commit.subject)
+                    .font(.system(size: 11.5, weight: isActive ? .semibold : .regular))
+                    .foregroundStyle(isActive ? Color.primary : Color.primary.opacity(0.88))
+                    .lineLimit(1)
+                    .truncationMode(.tail)
+
+                Text(commit.shortHash)
+                    .font(.system(size: 10, design: .monospaced))
+                    .foregroundStyle(isActive ? Color.accentColor.opacity(0.85) : Color.secondary.opacity(0.75))
+                    .lineLimit(1)
+            }
+            .padding(.vertical, 4)
+
+            Spacer(minLength: 0)
+        }
+        .padding(.horizontal, 6)
+        .background(
+            isActive
+                ? Color.accentColor.opacity(0.14)
+                : (isHovered ? Color.primary.opacity(0.05) : Color.clear),
+            in: RoundedRectangle(cornerRadius: 6, style: .continuous)
+        )
+        .onHover { hovering in
+            isHovered = hovering
+        }
+    }
+}
+
+// MARK: - Settings Popover
+
+private struct SettingsPopoverView: View {
+    @Bindable var state: UDiffAppState
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            Text("Viewer Settings")
+                .font(.headline)
+
+            Stepper(value: $state.contextLines, in: 0...50) {
+                HStack {
+                    Text("Context lines")
+                    Spacer()
+                    Text("\(state.contextLines)")
+                        .font(.system(.body, design: .monospaced))
+                        .foregroundStyle(.secondary)
+                }
+            }
+
+            HStack {
+                Text("Font size")
+                Slider(value: $state.fontSize, in: 9...16, step: 0.5)
+                Text(String(format: "%.1f", state.fontSize))
+                    .font(.system(.caption, design: .monospaced))
+                    .frame(width: 30, alignment: .trailing)
+            }
+        }
+        .padding(16)
+        .frame(width: 260)
+    }
+}
+
+// MARK: - Open Diff Sheet
+
+private struct OpenDiffSheet: View {
+    @Bindable var state: UDiffAppState
+    @Environment(\.dismiss) private var dismiss
+
+    enum Mode: String, CaseIterable {
+        case localGit = "Local Git"
+        case remoteGit = "Remote Git"
+        case patchFile = "Patch File"
+    }
+
+    @State private var mode: Mode = .localGit
+    @State private var repoPath: String = FileManager.default.currentDirectoryPath
+    @State private var revSpec: String = ""
+    @State private var remoteURL: String = ""
+    @State private var remoteRev: String = ""
+    @State private var patchPath: String = ""
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            Text("Open Diff")
+                .font(.headline)
+
+            Picker("Source", selection: $mode) {
+                ForEach(Mode.allCases, id: \.self) { m in
+                    Text(m.rawValue).tag(m)
+                }
+            }
+            .pickerStyle(.segmented)
+
+            switch mode {
+            case .localGit:
+                VStack(alignment: .leading, spacing: 8) {
+                    Text("Repository Path").font(.caption).foregroundStyle(.secondary)
+                    HStack {
+                        TextField("/path/to/repo", text: $repoPath)
+                            .textFieldStyle(.roundedBorder)
+                        Button("Browse…") {
+                            let panel = NSOpenPanel()
+                            panel.canChooseDirectories = true
+                            panel.canChooseFiles = false
+                            if panel.runModal() == .OK, let url = panel.url {
+                                repoPath = url.path
+                            }
+                        }
+                    }
+
+                    Text("Commit or Range (optional — leave blank for working tree / HEAD)")
+                        .font(.caption).foregroundStyle(.secondary)
+                    TextField("e.g. HEAD~3..HEAD, main..feature, or abc1234", text: $revSpec)
+                        .textFieldStyle(.roundedBorder)
+                }
+
+            case .remoteGit:
+                VStack(alignment: .leading, spacing: 8) {
+                    Text("Remote Git URL or GitHub Commit/Compare URL").font(.caption).foregroundStyle(.secondary)
+                    TextField("https://github.com/owner/repo or .../commit/sha", text: $remoteURL)
+                        .textFieldStyle(.roundedBorder)
+
+                    Text("Commit or Range (optional if embedded in URL)").font(.caption).foregroundStyle(.secondary)
+                    TextField("e.g. main..feature or HEAD~1..HEAD", text: $remoteRev)
+                        .textFieldStyle(.roundedBorder)
+                }
+
+            case .patchFile:
+                VStack(alignment: .leading, spacing: 8) {
+                    Text(".diff or .patch File Path").font(.caption).foregroundStyle(.secondary)
+                    HStack {
+                        TextField("/path/to/changes.patch", text: $patchPath)
+                            .textFieldStyle(.roundedBorder)
+                        Button("Browse…") {
+                            let panel = NSOpenPanel()
+                            panel.canChooseFiles = true
+                            panel.canChooseDirectories = false
+                            if panel.runModal() == .OK, let url = panel.url {
+                                patchPath = url.path
+                            }
+                        }
+                    }
+                }
+            }
+
+            HStack {
+                Spacer()
+                Button("Cancel") { dismiss() }
+                    .keyboardShortcut(.escape, modifiers: [])
+                Button("Open") {
+                    submit()
+                }
+                .buttonStyle(.borderedProminent)
+                .keyboardShortcut(.return, modifiers: [])
+            }
+            .padding(.top, 6)
+        }
+        .padding(20)
+        .frame(width: 480)
+    }
+
+    private func submit() {
+        switch mode {
+        case .localGit:
+            state.open(source: .gitLocal(
+                repoPath: repoPath,
+                revSpec: revSpec.isEmpty ? nil : revSpec
+            ))
+        case .remoteGit:
+            state.open(source: .gitRemote(
+                url: remoteURL,
+                revSpec: remoteRev.isEmpty ? nil : remoteRev
+            ))
+        case .patchFile:
+            state.open(source: .patchFile(path: patchPath))
+        }
+        dismiss()
+    }
+}

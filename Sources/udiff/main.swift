@@ -1,0 +1,351 @@
+import Foundation
+import Darwin
+import UDiffCore
+
+// MARK: - CLI Argument Parsing
+
+struct CLIOptions {
+    var mode: Mode = .cli
+    var repo: String?
+    var title: String?
+    var contextLines: Int?
+    var waitForReview: Bool = false
+    var outputFormat: OutputFormat = .markdown
+    var positional: [String] = []
+
+    enum Mode {
+        case cli
+        case app
+        case mcp
+        case profile
+        case help
+        case version
+    }
+
+    enum OutputFormat: String {
+        case markdown
+        case json
+    }
+
+    static func parse(_ args: [String]) -> CLIOptions {
+        var opts = CLIOptions()
+        var i = 1
+        while i < args.count {
+            let arg = args[i]
+            switch arg {
+            case "--mcp":
+                opts.mode = .mcp
+            case "--app":
+                opts.mode = .app
+            case "--profile":
+                opts.mode = .profile
+            case "-h", "--help":
+                opts.mode = .help
+            case "-v", "--version":
+                opts.mode = .version
+            case "-w", "--wait":
+                opts.waitForReview = true
+            case "-r", "--repo":
+                guard i + 1 < args.count else {
+                    fputs("udiff error: \(arg) requires a value\n", stderr)
+                    exit(2)
+                }
+                opts.repo = args[i + 1]
+                i += 1
+            case "-t", "--title":
+                guard i + 1 < args.count else {
+                    fputs("udiff error: \(arg) requires a value\n", stderr)
+                    exit(2)
+                }
+                opts.title = args[i + 1]
+                i += 1
+            case "-c", "--context":
+                guard i + 1 < args.count, let n = Int(args[i + 1]) else {
+                    fputs("udiff error: \(arg) requires an integer value\n", stderr)
+                    exit(2)
+                }
+                opts.contextLines = n
+                i += 1
+            case "--format":
+                guard i + 1 < args.count else {
+                    fputs("udiff error: --format requires 'md', 'markdown', or 'json'\n", stderr)
+                    exit(2)
+                }
+                let raw = args[i + 1].lowercased()
+                if raw == "md" || raw == "markdown" {
+                    opts.outputFormat = .markdown
+                } else if raw == "json" {
+                    opts.outputFormat = .json
+                } else {
+                    fputs("udiff error: unsupported format '\(args[i + 1])' (use 'md' or 'json')\n", stderr)
+                    exit(2)
+                }
+                i += 1
+            default:
+                // Ignore macOS LaunchServices -psn_* argument when launched via .app bundle
+                if arg.hasPrefix("-psn_") {
+                    opts.mode = .app
+                } else if arg.hasPrefix("-") && arg != "-" {
+                    fputs("udiff error: unknown option '\(arg)'. Run 'udiff --help' for usage.\n", stderr)
+                    exit(2)
+                } else {
+                    opts.positional.append(arg)
+                }
+            }
+            i += 1
+        }
+        return opts
+    }
+}
+
+// MARK: - App Launcher & IPC Dispatch
+
+func dispatchToRunningOrNewApp(_ request: IPCRequest) throws -> IPCResponse {
+    if !IPCClient.isServerRunning() {
+        try launchGUIAppInBackground()
+        // Wait up to 4 seconds for IPC socket to come up
+        let deadline = Date().addingTimeInterval(4.0)
+        while Date() < deadline {
+            if IPCClient.isServerRunning() { break }
+            usleep(50_000) // 50ms
+        }
+    }
+    return try IPCClient.send(request)
+}
+
+func launchGUIAppInBackground() throws {
+    // 1. If we are inside a .app bundle, launch it via `open -a`
+    let execPath = Bundle.main.executablePath ?? ProcessInfo.processInfo.arguments[0]
+    let resolvedExec = URL(fileURLWithPath: execPath).resolvingSymlinksInPath().path
+
+    if let appRange = resolvedExec.range(of: ".app/Contents/MacOS/") {
+        let appBundlePath = String(resolvedExec[..<appRange.lowerBound]) + ".app"
+        let process = Process()
+        process.executableURL = URL(fileURLWithPath: "/usr/bin/open")
+        process.arguments = ["-a", appBundlePath, "--args", "--app"]
+        process.standardInput = FileHandle.nullDevice
+        process.standardOutput = FileHandle.nullDevice
+        process.standardError = FileHandle.nullDevice
+        try process.run()
+        return
+    }
+
+    // 2. Check /Applications/udiff.app if installed
+    let installedApp = "/Applications/udiff.app"
+    if FileManager.default.fileExists(atPath: installedApp) {
+        let process = Process()
+        process.executableURL = URL(fileURLWithPath: "/usr/bin/open")
+        process.arguments = ["-a", installedApp, "--args", "--app"]
+        process.standardInput = FileHandle.nullDevice
+        process.standardOutput = FileHandle.nullDevice
+        process.standardError = FileHandle.nullDevice
+        try process.run()
+        return
+    }
+
+    // 3. Fallback: spawn this exact binary in `--app` mode detached
+    let process = Process()
+    process.executableURL = URL(fileURLWithPath: resolvedExec)
+    process.arguments = ["--app"]
+    process.standardInput = FileHandle.nullDevice
+    process.standardOutput = FileHandle.nullDevice
+    process.standardError = FileHandle.nullDevice
+    try process.run()
+}
+
+func resolveSourceSpec(from opts: CLIOptions) throws -> DiffSourceSpec {
+    let cwd = FileManager.default.currentDirectoryPath
+
+    // Explicit --repo
+    if let repo = opts.repo {
+        let rev = opts.positional.first
+        if isRemoteURL(repo) {
+            return .gitRemote(url: repo, revSpec: rev)
+        }
+        return .gitLocal(repoPath: resolvePath(repo, relativeTo: cwd), revSpec: rev)
+    }
+
+    guard let first = opts.positional.first else {
+        // No positional arg: open current git repo working tree / HEAD
+        return .gitLocal(repoPath: cwd, revSpec: nil)
+    }
+
+    // Stdin unified diff: `git diff | udiff -`
+    if first == "-" {
+        let data = FileHandle.standardInput.readDataToEndOfFile()
+        let text = String(decoding: data, as: UTF8.self)
+        return .rawDiff(text: text, title: opts.title ?? "Stdin Diff")
+    }
+
+    // Remote URL (GitHub commit/compare, remote git repo, or remote .diff/.patch)
+    if isRemoteURL(first) {
+        let rev = opts.positional.count > 1 ? opts.positional[1] : nil
+        return .gitRemote(url: first, revSpec: rev)
+    }
+
+    // Existing file or directory on disk
+    let candidatePath = resolvePath(first, relativeTo: cwd)
+    var isDir: ObjCBool = false
+    if FileManager.default.fileExists(atPath: candidatePath, isDirectory: &isDir) {
+        if isDir.boolValue {
+            let rev = opts.positional.count > 1 ? opts.positional[1] : nil
+            return .gitLocal(repoPath: candidatePath, revSpec: rev)
+        } else {
+            return .patchFile(path: candidatePath)
+        }
+    }
+
+    // Otherwise treat positional arg as a git commit / range in cwd (e.g. `udiff HEAD~3..HEAD`)
+    return .gitLocal(repoPath: cwd, revSpec: first)
+}
+
+func isRemoteURL(_ value: String) -> Bool {
+    value.hasPrefix("http://") || value.hasPrefix("https://")
+        || value.hasPrefix("git@") || value.hasPrefix("ssh://")
+}
+
+func resolvePath(_ path: String, relativeTo cwd: String) -> String {
+    let expanded = (path as NSString).expandingTildeInPath
+    if expanded.hasPrefix("/") { return expanded }
+    return URL(fileURLWithPath: cwd).appendingPathComponent(expanded).standardizedFileURL.path
+}
+
+func printUsage() {
+    let usage = """
+    udiff \(UDiffVersion.current) — Lightweight native macOS side-by-side diff viewer
+
+    USAGE:
+      udiff                                   Open working tree (or HEAD) of current git repo
+      udiff <commit | rev1..rev2>             Open commit or commit range in current git repo
+      udiff <file.diff | file.patch>          Open a .diff or .patch file
+      udiff <remote-url> [rev]                Open a remote git repo or GitHub commit/compare URL
+      git diff | udiff -                      Open a unified diff piped from stdin
+
+    OPTIONS:
+      -r, --repo <path|url>    Local git repo path or remote git URL
+      -t, --title <title>      Custom window/tab title
+      -c, --context <N>        Number of context lines around changes (default: 6)
+      -w, --wait               Wait for user to submit inline review comments, then print them
+          --format <md|json>   Output format for --wait review comments (default: markdown)
+          --app                Launch the native macOS GUI app directly
+          --mcp                Run as a stdio MCP server (for Antigravity / Claude Code)
+      -v, --version            Show version
+      -h, --help               Show this help
+    """
+    print(usage)
+}
+
+// MARK: - Main Entry Point
+
+let options = CLIOptions.parse(CommandLine.arguments)
+
+// Detect Finder / LaunchServices launch explicitly via LSEnvironment (not isatty,
+// since agents like Antigravity and Claude Code run CLI commands without a TTY).
+let launchedByFinder = ProcessInfo.processInfo.environment["UDIFF_LS_LAUNCH"] == "1"
+
+if options.mode == .help {
+    printUsage()
+    exit(0)
+}
+
+if options.mode == .version {
+    print("udiff \(UDiffVersion.current)")
+    exit(0)
+}
+
+if options.mode == .profile {
+    do {
+        let source = try resolveSourceSpec(from: options)
+        let t0 = CFAbsoluteTimeGetCurrent()
+        let doc = try DiffLoader.load(source: source, customTitle: options.title)
+        let tLoad = (CFAbsoluteTimeGetCurrent() - t0) * 1000
+        print(String(format: "DiffLoader.load: %.1f ms (%d files, +%d -%d)", tLoad, doc.files.count, doc.totalAdded, doc.totalDeleted))
+
+        var totalHL = 0.0
+        for file in doc.files {
+            let t1 = CFAbsoluteTimeGetCurrent()
+            let items = SideBySideBuilder.buildDisplayItems(for: file, contextLines: options.contextLines ?? 6)
+            let tItems = (CFAbsoluteTimeGetCurrent() - t1) * 1000
+
+            let t2 = CFAbsoluteTimeGetCurrent()
+            if let oldLines = file.oldLines {
+                _ = TreeSitterEngine.shared.highlightLines(oldLines, language: file.language)
+            }
+            if let newLines = file.newLines {
+                _ = TreeSitterEngine.shared.highlightLines(newLines, language: file.language)
+            }
+            let tHL = (CFAbsoluteTimeGetCurrent() - t2) * 1000
+            totalHL += tHL
+            print(String(format: "  %-50s rows=%-5d items=%-4d buildItems=%.1fms highlight=%.1fms (%@)",
+                         (file.newPath as NSString).utf8String!, file.rows.count, items.count, tItems, tHL, file.language.rawValue))
+        }
+        print(String(format: "Total highlight: %.1f ms | Grand total: %.1f ms", totalHL, tLoad + totalHL))
+    } catch {
+        fputs("profile error: \(error.localizedDescription)\n", stderr)
+        exit(1)
+    }
+    exit(0)
+}
+
+if options.mode == .mcp {
+    signal(SIGPIPE, SIG_IGN)
+    let server = MCPServer { request in
+        try dispatchToRunningOrNewApp(request)
+    }
+    server.runStdioLoop()
+    exit(0)
+}
+
+if options.mode == .app || launchedByFinder {
+    let initial: IPCRequest?
+    if !options.positional.isEmpty || options.repo != nil {
+        initial = (try? resolveSourceSpec(from: options)).map {
+            IPCRequest(
+                source: $0,
+                title: options.title,
+                contextLines: options.contextLines,
+                waitForReview: false
+            )
+        }
+    } else {
+        initial = nil
+    }
+    // If another udiff GUI is already running, forward the request and exit cleanly
+    if IPCClient.isServerRunning() {
+        if let initial {
+            _ = try? IPCClient.send(initial)
+        }
+        exit(0)
+    }
+    MainActor.assumeIsolated {
+        UDiffGUIHost.run(initialRequest: initial)
+    }
+    exit(0)
+}
+
+// Default CLI mode: send request to running udiff app (or launch it)
+do {
+    let source = try resolveSourceSpec(from: options)
+    let request = IPCRequest(
+        source: source,
+        title: options.title,
+        contextLines: options.contextLines,
+        waitForReview: options.waitForReview
+    )
+    let response = try dispatchToRunningOrNewApp(request)
+    if !response.ok {
+        fputs("udiff error: \(response.error ?? "unknown error")\n", stderr)
+        exit(1)
+    }
+    if options.waitForReview, let review = response.review {
+        switch options.outputFormat {
+        case .json:
+            print(review.toJSON())
+        case .markdown:
+            print(review.toMarkdown())
+        }
+    }
+} catch {
+    fputs("udiff error: \(error.localizedDescription)\n", stderr)
+    exit(1)
+}

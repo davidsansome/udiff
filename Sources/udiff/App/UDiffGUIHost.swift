@@ -1,0 +1,170 @@
+import AppKit
+import SwiftUI
+import UDiffCore
+
+@MainActor
+final class UDiffAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
+    let state = UDiffAppState()
+    private var window: NSWindow?
+    private var ipcServer: IPCServer?
+    private let initialRequest: IPCRequest?
+
+    init(initialRequest: IPCRequest? = nil) {
+        self.initialRequest = initialRequest
+        super.init()
+    }
+
+    func applicationDidFinishLaunching(_ notification: Notification) {
+        NSApp.setActivationPolicy(.regular)
+        setupMenuBar()
+        createAndShowMainWindow()
+        startIPCServer()
+
+        // Pre-warm Tree-sitter highlight queries in the background so first file opens instantly
+        DispatchQueue.global(qos: .utility).async {
+            for lang in DiffLanguage.allCases where lang != .plainText {
+                _ = TreeSitterEngine.shared.highlightQuery(for: lang)
+            }
+        }
+
+        if let req = initialRequest {
+            state.open(
+                source: req.source,
+                title: req.title,
+                contextLines: req.contextLines,
+                waitForReview: req.waitForReview,
+                requestID: req.id
+            )
+        }
+
+        NSApp.activate(ignoringOtherApps: true)
+    }
+
+    func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool {
+        true
+    }
+
+    func applicationWillTerminate(_ notification: Notification) {
+        state.finishAllWaitingSessions()
+        ipcServer?.stop()
+    }
+
+    func application(_ sender: NSApplication, openFiles filenames: [String]) {
+        for file in filenames {
+            var isDir: ObjCBool = false
+            if FileManager.default.fileExists(atPath: file, isDirectory: &isDir), isDir.boolValue {
+                state.open(source: .gitLocal(repoPath: file, revSpec: nil))
+            } else {
+                state.open(source: .patchFile(path: file))
+            }
+        }
+        bringToFront()
+        sender.reply(toOpenOrPrint: .success)
+    }
+
+    private func createAndShowMainWindow() {
+        let rootView = MainWindowView(state: state)
+        let hosting = NSHostingController(rootView: rootView)
+
+        let win = NSWindow(contentViewController: hosting)
+        win.title = "udiff"
+        win.styleMask = [.titled, .closable, .miniaturizable, .resizable]
+        win.titlebarAppearsTransparent = false
+        let screenFrame = NSScreen.main?.visibleFrame ?? NSRect(x: 0, y: 0, width: 1512, height: 940)
+        win.setFrame(screenFrame, display: true)
+        win.delegate = self
+        win.makeKeyAndOrderFront(nil)
+        self.window = win
+    }
+
+    private func bringToFront() {
+        if window == nil {
+            createAndShowMainWindow()
+        }
+        window?.makeKeyAndOrderFront(nil)
+        NSApp.activate(ignoringOtherApps: true)
+    }
+
+    private func startIPCServer() {
+        let server = IPCServer { [weak self] request, reply in
+            Task { @MainActor in
+                guard let self else {
+                    reply(IPCResponse(ok: false, error: "App unavailable"))
+                    return
+                }
+                self.bringToFront()
+                self.state.open(
+                    source: request.source,
+                    title: request.title,
+                    contextLines: request.contextLines,
+                    waitForReview: request.waitForReview,
+                    requestID: request.id,
+                    completion: reply
+                )
+            }
+        }
+        do {
+            try server.start()
+            self.ipcServer = server
+        } catch {
+            // Non-fatal if another instance already owns the socket
+            fputs("udiff: warning: IPC server failed to start: \(error.localizedDescription)\n", stderr)
+        }
+    }
+
+    private func setupMenuBar() {
+        let mainMenu = NSMenu()
+
+        // App Menu
+        let appMenuItem = NSMenuItem()
+        mainMenu.addItem(appMenuItem)
+        let appMenu = NSMenu()
+        appMenu.addItem(withTitle: "About udiff", action: #selector(NSApplication.orderFrontStandardAboutPanel(_:)), keyEquivalent: "")
+        appMenu.addItem(NSMenuItem.separator())
+        appMenu.addItem(withTitle: "Hide udiff", action: #selector(NSApplication.hide(_:)), keyEquivalent: "h")
+        appMenu.addItem(withTitle: "Quit udiff", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
+        appMenuItem.submenu = appMenu
+
+        // File Menu
+        let fileMenuItem = NSMenuItem()
+        mainMenu.addItem(fileMenuItem)
+        let fileMenu = NSMenu(title: "File")
+        let openItem = NSMenuItem(title: "Open Diff…", action: #selector(openDiffAction), keyEquivalent: "o")
+        openItem.target = self
+        fileMenu.addItem(openItem)
+        fileMenu.addItem(withTitle: "Close Window", action: #selector(NSWindow.performClose(_:)), keyEquivalent: "w")
+        fileMenuItem.submenu = fileMenu
+
+        // Edit Menu (enables standard copy/paste/select-all in TextEditor & TextFields)
+        let editMenuItem = NSMenuItem()
+        mainMenu.addItem(editMenuItem)
+        let editMenu = NSMenu(title: "Edit")
+        editMenu.addItem(withTitle: "Undo", action: Selector(("undo:")), keyEquivalent: "z")
+        editMenu.addItem(withTitle: "Redo", action: Selector(("redo:")), keyEquivalent: "Z")
+        editMenu.addItem(NSMenuItem.separator())
+        editMenu.addItem(withTitle: "Cut", action: #selector(NSText.cut(_:)), keyEquivalent: "x")
+        editMenu.addItem(withTitle: "Copy", action: #selector(NSText.copy(_:)), keyEquivalent: "c")
+        editMenu.addItem(withTitle: "Paste", action: #selector(NSText.paste(_:)), keyEquivalent: "v")
+        editMenu.addItem(withTitle: "Select All", action: #selector(NSText.selectAll(_:)), keyEquivalent: "a")
+        editMenuItem.submenu = editMenu
+
+        NSApp.mainMenu = mainMenu
+    }
+
+    @objc private func openDiffAction() {
+        state.showOpenSheet = true
+    }
+}
+
+@MainActor
+enum UDiffGUIHost {
+    private static var retainedDelegate: UDiffAppDelegate?
+
+    static func run(initialRequest: IPCRequest? = nil) {
+        let app = NSApplication.shared
+        let delegate = UDiffAppDelegate(initialRequest: initialRequest)
+        retainedDelegate = delegate
+        app.delegate = delegate
+        app.run()
+    }
+}
