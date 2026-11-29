@@ -25,6 +25,24 @@ mkdir -p "$APP_DIR/Contents/MacOS" "$APP_DIR/Contents/Resources"
 cp "$BIN_PATH" "$APP_DIR/Contents/MacOS/udiff"
 chmod +x "$APP_DIR/Contents/MacOS/udiff"
 
+ICON_SRC="$ROOT_DIR/Resources/AppIcon.png"
+if [ ! -f "$ICON_SRC" ]; then
+  echo "Error: missing app icon source at $ICON_SRC" >&2
+  exit 1
+fi
+
+echo "Generating AppIcon.icns..."
+ICONSET_DIR="$DIST_DIR/AppIcon.iconset"
+rm -rf "$ICONSET_DIR"
+mkdir -p "$ICONSET_DIR"
+for size in 16 32 128 256 512; do
+  size2x=$((size * 2))
+  sips -z "$size" "$size" "$ICON_SRC" --out "$ICONSET_DIR/icon_${size}x${size}.png" >/dev/null
+  sips -z "$size2x" "$size2x" "$ICON_SRC" --out "$ICONSET_DIR/icon_${size}x${size}@2x.png" >/dev/null
+done
+iconutil -c icns "$ICONSET_DIR" -o "$APP_DIR/Contents/Resources/AppIcon.icns"
+rm -rf "$ICONSET_DIR"
+
 cat > "$APP_DIR/Contents/Info.plist" <<'PLIST'
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
@@ -36,6 +54,8 @@ cat > "$APP_DIR/Contents/Info.plist" <<'PLIST'
     <string>μdiff</string>
     <key>CFBundleExecutable</key>
     <string>udiff</string>
+    <key>CFBundleIconFile</key>
+    <string>AppIcon</string>
     <key>CFBundleIdentifier</key>
     <string>com.udiff.app</string>
     <key>CFBundleInfoDictionaryVersion</key>
@@ -81,6 +101,8 @@ if [ "$INSTALL" = true ]; then
   echo "Installing /Applications/$APP_NAME..."
   rm -rf /Applications/udiff.app "/Applications/$APP_NAME"
   cp -R "$APP_DIR" "/Applications/$APP_NAME"
+  # Nudge Finder/Dock to refresh the cached app icon
+  touch "/Applications/$APP_NAME"
 
   echo "Installing CLI symlinks at ~/.local/bin/{μdiff,µdiff,udiff}..."
   mkdir -p "$HOME/.local/bin"
