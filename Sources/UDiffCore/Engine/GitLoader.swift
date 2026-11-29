@@ -178,6 +178,7 @@ public enum DiffLoader {
         let displaySpec: String
         let subtitle: String?
         var resolvedSingleCommitSHA: String? = nil
+        var preloadedBranchContext: BranchCommitContext? = nil
 
         let baseDiffFlags = [
             "diff", "--no-color", "--no-ext-diff", "--no-textconv",
@@ -185,30 +186,44 @@ public enum DiffLoader {
         ]
 
         if let rev = effectiveRev {
-            if rev.contains("...") {
-                let parts = rev.components(separatedBy: "...")
-                let left = parts.first.flatMap { $0.isEmpty ? nil : $0 } ?? "HEAD"
-                let right = parts.count > 1 && !parts[1].isEmpty ? parts[1] : "HEAD"
-                try validateRefToken(left)
-                try validateRefToken(right)
-                let base = try runGit(["merge-base", "--end-of-options", left, right], cwd: repoRoot)
-                    .trimmingCharacters(in: .whitespacesAndNewlines)
-                diffText = try runGit(baseDiffFlags + ["--end-of-options", "\(base)..\(right)"], cwd: repoRoot)
-                oldRef = base
-                newRef = right
-                displaySpec = rev
+            if rev.contains("..") {
+                // Commit range (a..b or a...b): list each commit individually in the sidebar
+                // and display the newest commit in the range first.
+                let rangeCommits = try loadRangeCommits(revSpec: rev, cwd: repoRoot)
+                guard let firstCommit = rangeCommits.first else {
+                    return DiffDocument(
+                        title: customTitle ?? rev,
+                        subtitle: "\(repoName) · \(rev)",
+                        sourceDescription: "\(repoRoot) (\(rev))",
+                        files: [],
+                        branchContext: nil
+                    )
+                }
+
+                let showOut = try runGit(
+                    [
+                        "show", "--first-parent", "-m", "--root",
+                        "--no-color", "--no-ext-diff", "--no-textconv",
+                        "--src-prefix=a/", "--dst-prefix=b/", "--find-renames",
+                        "--format=%H%x1f%P%x1f%s%x1e",
+                        "--end-of-options", firstCommit.id
+                    ],
+                    cwd: repoRoot
+                )
+                let (resolved, parent, subject, patchBody) = parseGitShowOutput(showOut)
+                diffText = patchBody
+                oldRef = parent
+                newRef = resolved
+                resolvedSingleCommitSHA = resolved
+                let shortSHA = String(resolved.prefix(8))
+                displaySpec = "\(shortSHA) \(subject)".trimmingCharacters(in: .whitespaces)
                 subtitle = "\(repoName) · \(rev)"
-            } else if rev.contains("..") {
-                let parts = rev.components(separatedBy: "..")
-                let left = parts.first.flatMap { $0.isEmpty ? nil : $0 } ?? "HEAD"
-                let right = parts.count > 1 && !parts[1].isEmpty ? parts[1] : "HEAD"
-                try validateRefToken(left)
-                try validateRefToken(right)
-                diffText = try runGit(baseDiffFlags + ["--end-of-options", "\(left)..\(right)"], cwd: repoRoot)
-                oldRef = left
-                newRef = right
-                displaySpec = rev
-                subtitle = "\(repoName) · \(rev)"
+                preloadedBranchContext = BranchCommitContext(
+                    repoLocation: .local(repoRoot: repoRoot),
+                    branchName: rev,
+                    activeCommitSHA: resolved,
+                    commits: rangeCommits
+                )
             } else {
                 // Single commit: fetch SHA, parent SHA, subject, and full patch in ONE `git show` call!
                 let showOut = try runGit(
@@ -289,7 +304,7 @@ public enum DiffLoader {
             parallelGroup.leave()
         }
 
-        if includeBranchContext, let sha = resolvedSingleCommitSHA {
+        if preloadedBranchContext == nil, includeBranchContext, let sha = resolvedSingleCommitSHA {
             parallelGroup.enter()
             DispatchQueue.global(qos: .userInitiated).async {
                 parallelBox.branch = loadLinearBranchContext(
@@ -303,7 +318,7 @@ public enum DiffLoader {
 
         parallelGroup.wait()
         let blobCache = parallelBox.blobs
-        let branchContext = parallelBox.branch
+        let branchContext = preloadedBranchContext ?? parallelBox.branch
         mark("blobs (\(blobSpecs.count)) + branch")
 
         let files = patches.map { patch -> FileDiff in
@@ -458,51 +473,65 @@ public enum DiffLoader {
     ) throws -> DiffDocument {
         try validateRevSpec(revSpec)
 
-        let baseDiffFlags = [
-            "diff", "--no-color", "--no-ext-diff", "--no-textconv",
-            "--src-prefix=a/", "--dst-prefix=b/", "--find-renames"
-        ]
-
         let diffText: String
         let oldRef: String
         let newRef: String
         let displayTitle: String
         var resolvedSingleCommitSHA: String? = nil
+        var preloadedBranchContext: BranchCommitContext? = nil
 
-        if revSpec.contains("...") {
-            let parts = revSpec.components(separatedBy: "...")
-            let left = parts[0].isEmpty ? "HEAD" : parts[0]
-            let right = parts.count > 1 && !parts[1].isEmpty ? parts[1] : "HEAD"
-            try validateRefToken(left)
-            try validateRefToken(right)
-            let base = try runGit(["merge-base", "--end-of-options", left, right], cwd: bareRepoPath)
-                .trimmingCharacters(in: .whitespacesAndNewlines)
-            diffText = try runGit(baseDiffFlags + ["--end-of-options", "\(base)..\(right)"], cwd: bareRepoPath)
-            oldRef = base
-            newRef = right
-            displayTitle = "\(displayRepoName) \(revSpec)"
-        } else if revSpec.contains("..") {
-            let parts = revSpec.components(separatedBy: "..")
-            let left = parts[0].isEmpty ? "HEAD" : parts[0]
-            let right = parts.count > 1 && !parts[1].isEmpty ? parts[1] : "HEAD"
-            try validateRefToken(left)
-            try validateRefToken(right)
-            diffText = try runGit(baseDiffFlags + ["--end-of-options", "\(left)..\(right)"], cwd: bareRepoPath)
-            oldRef = left
-            newRef = right
-            displayTitle = "\(displayRepoName) \(revSpec)"
-        } else {
-            let resolved = try runGit(["rev-parse", "--verify", "--end-of-options", "\(revSpec)^{commit}"], cwd: bareRepoPath)
-                .trimmingCharacters(in: .whitespacesAndNewlines)
-            let parent = (try? runGit(["rev-parse", "--verify", "--end-of-options", "\(resolved)^"], cwd: bareRepoPath)
-                .trimmingCharacters(in: .whitespacesAndNewlines)) ?? emptyTreeSHA
-            diffText = try runGit(baseDiffFlags + ["--end-of-options", parent, resolved], cwd: bareRepoPath)
+        if revSpec.contains("..") {
+            let rangeCommits = try loadRangeCommits(revSpec: revSpec, cwd: bareRepoPath)
+            guard let firstCommit = rangeCommits.first else {
+                return DiffDocument(
+                    title: customTitle ?? "\(displayRepoName) \(revSpec)",
+                    subtitle: "\(displayRepoName) · \(revSpec)",
+                    sourceDescription: sourceDescription,
+                    files: [],
+                    branchContext: nil
+                )
+            }
+
+            let showOut = try runGit(
+                [
+                    "show", "--first-parent", "-m", "--root",
+                    "--no-color", "--no-ext-diff", "--no-textconv",
+                    "--src-prefix=a/", "--dst-prefix=b/", "--find-renames",
+                    "--format=%H%x1f%P%x1f%s%x1e",
+                    "--end-of-options", firstCommit.id
+                ],
+                cwd: bareRepoPath
+            )
+            let (resolved, parent, subject, patchBody) = parseGitShowOutput(showOut)
+            diffText = patchBody
             oldRef = parent
             newRef = resolved
             resolvedSingleCommitSHA = resolved
             let shortSHA = String(resolved.prefix(8))
-            let subject = (try? runGit(["log", "-1", "--pretty=%s", "--end-of-options", resolved], cwd: bareRepoPath)
-                .trimmingCharacters(in: .whitespacesAndNewlines)) ?? ""
+            displayTitle = "\(shortSHA) \(subject)".trimmingCharacters(in: .whitespaces)
+            preloadedBranchContext = BranchCommitContext(
+                repoLocation: .remote(url: remoteURL),
+                branchName: revSpec,
+                activeCommitSHA: resolved,
+                commits: rangeCommits
+            )
+        } else {
+            let showOut = try runGit(
+                [
+                    "show", "--first-parent", "-m", "--root",
+                    "--no-color", "--no-ext-diff", "--no-textconv",
+                    "--src-prefix=a/", "--dst-prefix=b/", "--find-renames",
+                    "--format=%H%x1f%P%x1f%s%x1e",
+                    "--end-of-options", revSpec
+                ],
+                cwd: bareRepoPath
+            )
+            let (resolved, parent, subject, patchBody) = parseGitShowOutput(showOut)
+            diffText = patchBody
+            oldRef = parent
+            newRef = resolved
+            resolvedSingleCommitSHA = resolved
+            let shortSHA = String(resolved.prefix(8))
             displayTitle = "\(shortSHA) \(subject)".trimmingCharacters(in: .whitespaces)
         }
 
@@ -529,7 +558,9 @@ public enum DiffLoader {
         }
 
         let branchContext: BranchCommitContext?
-        if includeBranchContext, let sha = resolvedSingleCommitSHA {
+        if let preloadedBranchContext {
+            branchContext = preloadedBranchContext
+        } else if includeBranchContext, let sha = resolvedSingleCommitSHA {
             branchContext = loadLinearBranchContext(
                 cwd: bareRepoPath,
                 activeCommitSHA: sha,
@@ -546,6 +577,48 @@ public enum DiffLoader {
             files: files,
             branchContext: branchContext
         )
+    }
+
+    /// Lists individual commits in a commit range (`a..b` or `a...b`) along the first-parent line.
+    private static func loadRangeCommits(revSpec: String, cwd: String) throws -> [CommitInfo] {
+        let logRange: String
+        if revSpec.contains("...") {
+            let parts = revSpec.components(separatedBy: "...")
+            let left = parts.first.flatMap { $0.isEmpty ? nil : $0 } ?? "HEAD"
+            let right = parts.count > 1 && !parts[1].isEmpty ? parts[1] : "HEAD"
+            try validateRefToken(left)
+            try validateRefToken(right)
+            let base = try runGit(["merge-base", "--end-of-options", left, right], cwd: cwd)
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            logRange = "\(base)..\(right)"
+        } else {
+            let parts = revSpec.components(separatedBy: "..")
+            let left = parts.first.flatMap { $0.isEmpty ? nil : $0 } ?? "HEAD"
+            let right = parts.count > 1 && !parts[1].isEmpty ? parts[1] : "HEAD"
+            try validateRefToken(left)
+            try validateRefToken(right)
+            logRange = "\(left)..\(right)"
+        }
+
+        let output = try runGit(
+            ["log", "--first-parent", "--format=%H%x1f%h%x1f%s%x1f%an", "--end-of-options", logRange],
+            cwd: cwd
+        )
+
+        var commits: [CommitInfo] = []
+        for rawLine in output.components(separatedBy: "\n") {
+            let line = rawLine.trimmingCharacters(in: .newlines)
+            guard !line.isEmpty else { continue }
+            let fields = line.components(separatedBy: "\u{1F}")
+            guard fields.count >= 4 else { continue }
+            commits.append(CommitInfo(
+                id: fields[0],
+                shortHash: fields[1],
+                subject: fields[2],
+                author: fields[3]
+            ))
+        }
+        return commits
     }
 
     private static func parseGitShowOutput(_ output: String) -> (sha: String, parent: String, subject: String, patchBody: String) {
