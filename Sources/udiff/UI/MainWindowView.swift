@@ -367,11 +367,6 @@ private struct BranchCommitsPane: View {
                 .onAppear {
                     proxy.scrollTo(branch.activeCommitSHA, anchor: .center)
                 }
-                .onChange(of: branch.activeCommitSHA) { _, newSHA in
-                    withAnimation(.easeInOut(duration: 0.2)) {
-                        proxy.scrollTo(newSHA, anchor: .center)
-                    }
-                }
             }
         }
     }
@@ -414,10 +409,19 @@ private struct CommitSidebarRow: View {
                     .lineLimit(1)
                     .truncationMode(.tail)
 
-                Text(commit.shortHash)
-                    .font(.system(size: 10, design: .monospaced))
-                    .foregroundStyle(isActive ? Color.accentColor.opacity(0.85) : Color.secondary.opacity(0.75))
-                    .lineLimit(1)
+                HStack(spacing: 4) {
+                    Text(commit.shortHash)
+                        .font(.system(size: 10, design: .monospaced))
+                    if !commit.author.isEmpty {
+                        Text("·")
+                            .font(.system(size: 10))
+                        Text(commit.author)
+                            .font(.system(size: 10))
+                            .truncationMode(.tail)
+                    }
+                }
+                .foregroundStyle(isActive ? Color.accentColor.opacity(0.85) : Color.secondary.opacity(0.75))
+                .lineLimit(1)
             }
             .padding(.vertical, 4)
 

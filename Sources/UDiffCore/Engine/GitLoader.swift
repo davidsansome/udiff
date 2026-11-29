@@ -592,7 +592,7 @@ public enum DiffLoader {
 
     private static func parseLinearLogWithBranch(ref: String, cwd: String, limit: Int) -> ([CommitInfo], String?) {
         guard let output = try? runGit(
-            ["log", "--first-parent", "-n", "\(limit)", "--format=%H%x1f%h%x1f%s%x1f%D", "--end-of-options", ref],
+            ["log", "--first-parent", "-n", "\(limit)", "--format=%H%x1f%h%x1f%s%x1f%an%x1f%D", "--end-of-options", ref],
             cwd: cwd
         ) else {
             return ([], nil)
@@ -604,9 +604,9 @@ public enum DiffLoader {
             let line = rawLine.trimmingCharacters(in: .newlines)
             guard !line.isEmpty else { continue }
             let fields = line.components(separatedBy: "\u{1F}")
-            guard fields.count >= 3 else { continue }
-            if detectedBranch == nil && fields.count >= 4 {
-                let deco = fields[3]
+            guard fields.count >= 4 else { continue }
+            if detectedBranch == nil && fields.count >= 5 {
+                let deco = fields[4]
                 if let arrow = deco.range(of: "HEAD -> ") {
                     let after = deco[arrow.upperBound...]
                     let name = after.split(separator: ",").first.map { String($0).trimmingCharacters(in: .whitespaces) }
@@ -616,7 +616,8 @@ public enum DiffLoader {
             commits.append(CommitInfo(
                 id: fields[0],
                 shortHash: fields[1],
-                subject: fields[2]
+                subject: fields[2],
+                author: fields[3]
             ))
         }
         return (commits, detectedBranch)

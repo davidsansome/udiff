@@ -173,11 +173,13 @@ public struct CommitInfo: Identifiable, Hashable, Codable, Sendable {
     public let id: String // full SHA
     public let shortHash: String
     public let subject: String
+    public let author: String
 
-    public init(id: String, shortHash: String, subject: String) {
+    public init(id: String, shortHash: String, subject: String, author: String = "") {
         self.id = id
         self.shortHash = shortHash
         self.subject = subject
+        self.author = author
     }
 }
 

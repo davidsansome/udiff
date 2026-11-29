@@ -258,6 +258,7 @@ final class UDiffCoreTests: XCTestCase {
         XCTAssertEqual(branch.commits[1].subject, "Initial commit")
         XCTAssertEqual(branch.activeCommitSHA, branch.commits[1].id)
         XCTAssertFalse(branch.commits[1].shortHash.isEmpty)
+        XCTAssertEqual(branch.commits[1].author, "UDiff Test")
     }
 
     // MARK: - Remote URL Parsing
