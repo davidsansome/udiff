@@ -56,10 +56,10 @@ public enum IPCError: LocalizedError, Sendable {
         switch self {
         case .socketCreationFailed(let code): return "Failed to create IPC socket (errno \(code))"
         case .bindFailed(let code): return "Failed to bind IPC socket (errno \(code))"
-        case .alreadyRunning: return "Another udiff instance is already running"
-        case .connectFailed(let code): return "Failed to connect to udiff app (errno \(code))"
-        case .sendFailed: return "Failed to send request to udiff app"
-        case .invalidResponse: return "Received invalid response from udiff app"
+        case .alreadyRunning: return "Another μdiff instance is already running"
+        case .connectFailed(let code): return "Failed to connect to μdiff app (errno \(code))"
+        case .sendFailed: return "Failed to send request to μdiff app"
+        case .invalidResponse: return "Received invalid response from μdiff app"
         }
     }
 }

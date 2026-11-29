@@ -258,7 +258,7 @@ struct MainWindowView: View {
                 .font(.system(size: 44, weight: .light))
                 .foregroundStyle(.secondary)
 
-            Text("udiff")
+            Text("μdiff")
                 .font(.system(size: 24, weight: .semibold))
 
             Text("Lightweight native macOS side-by-side diff viewer.\nOpen a git commit/range, remote repo, or drop a .diff / .patch file here.")

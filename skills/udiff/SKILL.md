@@ -1,11 +1,11 @@
 ---
 name: udiff
-description: Open a lightweight native macOS side-by-side diff viewer (`udiff`) to visually inspect git commits, commit ranges, remote repos, or `.diff`/`.patch` files, and optionally collect inline review comments from the user.
+description: Open a lightweight native macOS side-by-side diff viewer (`μdiff`, CLI `udiff`) to visually inspect git commits, commit ranges, remote repos, or `.diff`/`.patch` files, and optionally collect inline review comments from the user.
 ---
 
-# udiff — Native macOS Diff Viewer Skill
+# μdiff — Native macOS Diff Viewer Skill
 
-Use `udiff` whenever the user wants to visually inspect a diff, review a commit or branch range, open a `.diff`/`.patch` file, or leave inline code review comments.
+Use μdiff (invoke via `udiff`; `μdiff` and `µdiff` are also installed as CLI aliases) whenever the user wants to visually inspect a diff, review a commit or branch range, open a `.diff`/`.patch` file, or leave inline code review comments.
 
 ## Quick Commands (CLI)
 
@@ -41,11 +41,11 @@ When the user wants to review your changes and send inline comments back to you:
 udiff --wait --format json --title "Review: <summary>"
 ```
 
-`udiff` will open the native window with a **Submit Review** button. Once the user adds inline comments on any lines and clicks **Submit Review**, the command exits and prints the structured comments (file path, side, line number, code snippet, and comment text) to stdout.
+μdiff will open the native window with a **Submit Review** button. Once the user adds inline comments on any lines and clicks **Submit Review**, the command exits and prints the structured comments (file path, side, line number, code snippet, and comment text) to stdout.
 
 ## MCP Server Mode
 
-If `udiff` is configured as an MCP server (`udiff --mcp`), prefer its structured tools:
+If μdiff is configured as an MCP server (`udiff --mcp`), prefer its structured tools:
 - `open_diff(repo, rev, title, context_lines, wait_for_review)`
 - `open_patch(path, diff_text, title, context_lines, wait_for_review)`
 - `review_diff(repo, rev, patch_path, title)` — opens the diff and waits for the user's inline review comments.

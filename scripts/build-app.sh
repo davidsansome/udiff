@@ -3,7 +3,8 @@ set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "$0")/.." && pwd)"
 DIST_DIR="$ROOT_DIR/dist"
-APP_DIR="$DIST_DIR/udiff.app"
+APP_NAME=$'\xce\xbcdiff.app' # U+03BC (Greek small letter mu)
+APP_DIR="$DIST_DIR/$APP_NAME"
 INSTALL=false
 
 for arg in "$@"; do
@@ -12,14 +13,14 @@ for arg in "$@"; do
   esac
 done
 
-echo "Building udiff (release)..."
+echo "Building μdiff (release)..."
 cd "$ROOT_DIR"
 swift build -c release
 
 BIN_PATH="$(swift build -c release --show-bin-path)/udiff"
 
 echo "Bundling $APP_DIR..."
-rm -rf "$APP_DIR"
+rm -rf "$DIST_DIR/udiff.app" "$APP_DIR"
 mkdir -p "$APP_DIR/Contents/MacOS" "$APP_DIR/Contents/Resources"
 cp "$BIN_PATH" "$APP_DIR/Contents/MacOS/udiff"
 chmod +x "$APP_DIR/Contents/MacOS/udiff"
@@ -31,6 +32,8 @@ cat > "$APP_DIR/Contents/Info.plist" <<'PLIST'
 <dict>
     <key>CFBundleDevelopmentRegion</key>
     <string>en</string>
+    <key>CFBundleDisplayName</key>
+    <string>μdiff</string>
     <key>CFBundleExecutable</key>
     <string>udiff</string>
     <key>CFBundleIdentifier</key>
@@ -38,7 +41,7 @@ cat > "$APP_DIR/Contents/Info.plist" <<'PLIST'
     <key>CFBundleInfoDictionaryVersion</key>
     <string>6.0</string>
     <key>CFBundleName</key>
-    <string>udiff</string>
+    <string>μdiff</string>
     <key>CFBundlePackageType</key>
     <string>APPL</string>
     <key>CFBundleShortVersionString</key>
@@ -75,13 +78,22 @@ PLIST
 echo "Built $APP_DIR"
 
 if [ "$INSTALL" = true ]; then
-  echo "Installing /Applications/udiff.app..."
-  rm -rf /Applications/udiff.app
-  cp -R "$APP_DIR" /Applications/udiff.app
+  echo "Installing /Applications/$APP_NAME..."
+  rm -rf /Applications/udiff.app "/Applications/$APP_NAME"
+  cp -R "$APP_DIR" "/Applications/$APP_NAME"
 
-  echo "Installing CLI symlink at ~/.local/bin/udiff..."
+  echo "Installing CLI symlinks at ~/.local/bin/{μdiff,µdiff,udiff}..."
   mkdir -p "$HOME/.local/bin"
-  ln -sf /Applications/udiff.app/Contents/MacOS/udiff "$HOME/.local/bin/udiff"
+  TARGET_BIN="/Applications/$APP_NAME/Contents/MacOS/udiff"
+  # U+03BC (Greek small letter mu), U+00B5 (micro sign / Option+M), and ASCII fallback.
+  # Remove any stale U+00B5 entry first so case-insensitive APFS keeps the U+03BC name
+  # (APFS case-folding maps U+00B5 -> U+03BC automatically; case-sensitive volumes get both).
+  rm -f "$HOME/.local/bin/"$'\xc2\xb5diff' "$HOME/.local/bin/"$'\xce\xbcdiff'
+  ln -s "$TARGET_BIN" "$HOME/.local/bin/"$'\xce\xbcdiff'
+  if [ ! -e "$HOME/.local/bin/"$'\xc2\xb5diff' ]; then
+    ln -s "$TARGET_BIN" "$HOME/.local/bin/"$'\xc2\xb5diff'
+  fi
+  ln -sf "$TARGET_BIN" "$HOME/.local/bin/udiff"
 
   echo "Installing agent skill for Antigravity & Claude Code..."
   mkdir -p "$HOME/.gemini/config/skills/udiff" "$HOME/.claude/skills/udiff"

@@ -65,6 +65,7 @@ public final class MCPServer: @unchecked Sendable {
                 ],
                 "serverInfo": [
                     "name": "udiff",
+                    "title": "μdiff",
                     "version": UDiffVersion.current
                 ]
             ]
@@ -89,7 +90,7 @@ public final class MCPServer: @unchecked Sendable {
         [
             [
                 "name": "open_diff",
-                "description": "Open a native macOS side-by-side diff window in udiff for a local or remote git repository (working tree, commit, or commit range). Returns immediately unless wait_for_review is true.",
+                "description": "Open a native macOS side-by-side diff window in μdiff for a local or remote git repository (working tree, commit, or commit range). Returns immediately unless wait_for_review is true.",
                 "inputSchema": [
                     "type": "object",
                     "properties": [
@@ -118,7 +119,7 @@ public final class MCPServer: @unchecked Sendable {
             ],
             [
                 "name": "open_patch",
-                "description": "Open a .diff or .patch file (or raw unified diff text) in the native macOS udiff viewer.",
+                "description": "Open a .diff or .patch file (or raw unified diff text) in the native macOS μdiff viewer.",
                 "inputSchema": [
                     "type": "object",
                     "properties": [
@@ -147,7 +148,7 @@ public final class MCPServer: @unchecked Sendable {
             ],
             [
                 "name": "review_diff",
-                "description": "Open a diff in udiff and wait for the user to inspect it, leave inline review comments, and click Submit Review. Returns structured review comments.",
+                "description": "Open a diff in μdiff and wait for the user to inspect it, leave inline review comments, and click Submit Review. Returns structured review comments.",
                 "inputSchema": [
                     "type": "object",
                     "properties": [
@@ -165,7 +166,7 @@ public final class MCPServer: @unchecked Sendable {
                         ],
                         "title": [
                             "type": "string",
-                            "description": "Optional review title shown in udiff."
+                            "description": "Optional review title shown in μdiff."
                         ]
                     ]
                 ]
@@ -242,14 +243,14 @@ public final class MCPServer: @unchecked Sendable {
         do {
             let response = try dispatchRequest(request)
             if !response.ok {
-                return encodeToolError(id: id, message: response.error ?? "udiff failed to open diff")
+                return encodeToolError(id: id, message: response.error ?? "μdiff failed to open diff")
             }
 
             let text: String
             if let review = response.review {
                 text = review.toMarkdown() + "\n\n---\nJSON:\n```json\n" + review.toJSON() + "\n```"
             } else {
-                text = "Opened diff in udiff."
+                text = "Opened diff in μdiff."
             }
 
             let result: [String: Any] = [

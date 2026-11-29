@@ -47,28 +47,28 @@ struct CLIOptions {
                 opts.waitForReview = true
             case "-r", "--repo":
                 guard i + 1 < args.count else {
-                    fputs("udiff error: \(arg) requires a value\n", stderr)
+                    fputs("μdiff error: \(arg) requires a value\n", stderr)
                     exit(2)
                 }
                 opts.repo = args[i + 1]
                 i += 1
             case "-t", "--title":
                 guard i + 1 < args.count else {
-                    fputs("udiff error: \(arg) requires a value\n", stderr)
+                    fputs("μdiff error: \(arg) requires a value\n", stderr)
                     exit(2)
                 }
                 opts.title = args[i + 1]
                 i += 1
             case "-c", "--context":
                 guard i + 1 < args.count, let n = Int(args[i + 1]) else {
-                    fputs("udiff error: \(arg) requires an integer value\n", stderr)
+                    fputs("μdiff error: \(arg) requires an integer value\n", stderr)
                     exit(2)
                 }
                 opts.contextLines = n
                 i += 1
             case "--format":
                 guard i + 1 < args.count else {
-                    fputs("udiff error: --format requires 'md', 'markdown', or 'json'\n", stderr)
+                    fputs("μdiff error: --format requires 'md', 'markdown', or 'json'\n", stderr)
                     exit(2)
                 }
                 let raw = args[i + 1].lowercased()
@@ -77,7 +77,7 @@ struct CLIOptions {
                 } else if raw == "json" {
                     opts.outputFormat = .json
                 } else {
-                    fputs("udiff error: unsupported format '\(args[i + 1])' (use 'md' or 'json')\n", stderr)
+                    fputs("μdiff error: unsupported format '\(args[i + 1])' (use 'md' or 'json')\n", stderr)
                     exit(2)
                 }
                 i += 1
@@ -86,7 +86,7 @@ struct CLIOptions {
                 if arg.hasPrefix("-psn_") {
                     opts.mode = .app
                 } else if arg.hasPrefix("-") && arg != "-" {
-                    fputs("udiff error: unknown option '\(arg)'. Run 'udiff --help' for usage.\n", stderr)
+                    fputs("μdiff error: unknown option '\(arg)'. Run 'μdiff --help' for usage.\n", stderr)
                     exit(2)
                 } else {
                     opts.positional.append(arg)
@@ -130,17 +130,18 @@ func launchGUIAppInBackground() throws {
         return
     }
 
-    // 2. Check /Applications/udiff.app if installed
-    let installedApp = "/Applications/udiff.app"
-    if FileManager.default.fileExists(atPath: installedApp) {
-        let process = Process()
-        process.executableURL = URL(fileURLWithPath: "/usr/bin/open")
-        process.arguments = ["-a", installedApp, "--args", "--app"]
-        process.standardInput = FileHandle.nullDevice
-        process.standardOutput = FileHandle.nullDevice
-        process.standardError = FileHandle.nullDevice
-        try process.run()
-        return
+    // 2. Check /Applications/μdiff.app (or legacy /Applications/udiff.app) if installed
+    for installedApp in ["/Applications/μdiff.app", "/Applications/udiff.app"] {
+        if FileManager.default.fileExists(atPath: installedApp) {
+            let process = Process()
+            process.executableURL = URL(fileURLWithPath: "/usr/bin/open")
+            process.arguments = ["-a", installedApp, "--args", "--app"]
+            process.standardInput = FileHandle.nullDevice
+            process.standardOutput = FileHandle.nullDevice
+            process.standardError = FileHandle.nullDevice
+            try process.run()
+            return
+        }
     }
 
     // 3. Fallback: spawn this exact binary in `--app` mode detached
@@ -212,14 +213,14 @@ func resolvePath(_ path: String, relativeTo cwd: String) -> String {
 
 func printUsage() {
     let usage = """
-    udiff \(UDiffVersion.current) — Lightweight native macOS side-by-side diff viewer
+    μdiff \(UDiffVersion.current) — Lightweight native macOS side-by-side diff viewer
 
     USAGE:
-      udiff                                   Open working tree (or HEAD) of current git repo
-      udiff <commit | rev1..rev2>             Open commit or commit range in current git repo
-      udiff <file.diff | file.patch>          Open a .diff or .patch file
-      udiff <remote-url> [rev]                Open a remote git repo or GitHub commit/compare URL
-      git diff | udiff -                      Open a unified diff piped from stdin
+      μdiff                                   Open working tree (or HEAD) of current git repo
+      μdiff <commit | rev1..rev2>             Open commit or commit range in current git repo
+      μdiff <file.diff | file.patch>          Open a .diff or .patch file
+      μdiff <remote-url> [rev]                Open a remote git repo or GitHub commit/compare URL
+      git diff | μdiff -                      Open a unified diff piped from stdin
 
     OPTIONS:
       -r, --repo <path|url>    Local git repo path or remote git URL
@@ -249,7 +250,7 @@ if options.mode == .help {
 }
 
 if options.mode == .version {
-    print("udiff \(UDiffVersion.current)")
+    print("μdiff \(UDiffVersion.current)")
     exit(0)
 }
 
@@ -334,7 +335,7 @@ do {
     )
     let response = try dispatchToRunningOrNewApp(request)
     if !response.ok {
-        fputs("udiff error: \(response.error ?? "unknown error")\n", stderr)
+        fputs("μdiff error: \(response.error ?? "unknown error")\n", stderr)
         exit(1)
     }
     if options.waitForReview, let review = response.review {
@@ -346,6 +347,6 @@ do {
         }
     }
 } catch {
-    fputs("udiff error: \(error.localizedDescription)\n", stderr)
+    fputs("μdiff error: \(error.localizedDescription)\n", stderr)
     exit(1)
 }

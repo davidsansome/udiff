@@ -70,7 +70,7 @@ final class UDiffAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate 
         let hosting = NSHostingController(rootView: rootView)
 
         let win = NSWindow(contentViewController: hosting)
-        win.title = "udiff"
+        win.title = "μdiff"
         win.acceptsMouseMovedEvents = true
         win.styleMask = [.titled, .closable, .miniaturizable, .resizable]
         win.titlebarAppearsTransparent = false
@@ -112,7 +112,7 @@ final class UDiffAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate 
             self.ipcServer = server
         } catch {
             // Non-fatal if another instance already owns the socket
-            fputs("udiff: warning: IPC server failed to start: \(error.localizedDescription)\n", stderr)
+            fputs("μdiff: warning: IPC server failed to start: \(error.localizedDescription)\n", stderr)
         }
     }
 
@@ -123,10 +123,10 @@ final class UDiffAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate 
         let appMenuItem = NSMenuItem()
         mainMenu.addItem(appMenuItem)
         let appMenu = NSMenu()
-        appMenu.addItem(withTitle: "About udiff", action: #selector(NSApplication.orderFrontStandardAboutPanel(_:)), keyEquivalent: "")
+        appMenu.addItem(withTitle: "About μdiff", action: #selector(NSApplication.orderFrontStandardAboutPanel(_:)), keyEquivalent: "")
         appMenu.addItem(NSMenuItem.separator())
-        appMenu.addItem(withTitle: "Hide udiff", action: #selector(NSApplication.hide(_:)), keyEquivalent: "h")
-        appMenu.addItem(withTitle: "Quit udiff", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
+        appMenu.addItem(withTitle: "Hide μdiff", action: #selector(NSApplication.hide(_:)), keyEquivalent: "h")
+        appMenu.addItem(withTitle: "Quit μdiff", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
         appMenuItem.submenu = appMenu
 
         // File Menu
