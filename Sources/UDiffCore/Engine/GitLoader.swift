@@ -178,6 +178,7 @@ public enum DiffLoader {
         let displaySpec: String
         let subtitle: String?
         var resolvedSingleCommitSHA: String? = nil
+        var resolvedCommitInfo: CommitInfo? = nil
         var preloadedBranchContext: BranchCommitContext? = nil
 
         let baseDiffFlags = [
@@ -200,49 +201,31 @@ public enum DiffLoader {
                     )
                 }
 
-                let showOut = try runGit(
-                    [
-                        "show", "--first-parent", "-m", "--root",
-                        "--no-color", "--no-ext-diff", "--no-textconv",
-                        "--src-prefix=a/", "--dst-prefix=b/", "--find-renames",
-                        "--format=%H%x1f%P%x1f%s%x1e",
-                        "--end-of-options", firstCommit.id
-                    ],
-                    cwd: repoRoot
-                )
-                let (resolved, parent, subject, patchBody) = parseGitShowOutput(showOut)
-                diffText = patchBody
-                oldRef = parent
-                newRef = resolved
-                resolvedSingleCommitSHA = resolved
-                let shortSHA = String(resolved.prefix(8))
-                displaySpec = "\(shortSHA) \(subject)".trimmingCharacters(in: .whitespaces)
+                let parsed = try runGitShow(rev: firstCommit.id, cwd: repoRoot)
+                diffText = parsed.patchBody
+                oldRef = parsed.parent
+                newRef = parsed.sha
+                resolvedSingleCommitSHA = parsed.sha
+                resolvedCommitInfo = parsed.commitInfo ?? firstCommit
+                let shortSHA = String(parsed.sha.prefix(8))
+                displaySpec = "\(shortSHA) \(parsed.subject)".trimmingCharacters(in: .whitespaces)
                 subtitle = "\(repoName) · \(rev)"
                 preloadedBranchContext = BranchCommitContext(
                     repoLocation: .local(repoRoot: repoRoot),
                     branchName: rev,
-                    activeCommitSHA: resolved,
+                    activeCommitSHA: parsed.sha,
                     commits: rangeCommits
                 )
             } else {
-                // Single commit: fetch SHA, parent SHA, subject, and full patch in ONE `git show` call!
-                let showOut = try runGit(
-                    [
-                        "show", "--first-parent", "-m", "--root",
-                        "--no-color", "--no-ext-diff", "--no-textconv",
-                        "--src-prefix=a/", "--dst-prefix=b/", "--find-renames",
-                        "--format=%H%x1f%P%x1f%s%x1e",
-                        "--end-of-options", rev
-                    ],
-                    cwd: repoRoot
-                )
-                let (resolved, parent, subject, patchBody) = parseGitShowOutput(showOut)
-                diffText = patchBody
-                oldRef = parent
-                newRef = resolved
-                resolvedSingleCommitSHA = resolved
-                let shortSHA = String(resolved.prefix(8))
-                displaySpec = "\(shortSHA) \(subject)".trimmingCharacters(in: .whitespaces)
+                // Single commit: fetch SHA, parent SHA, subject, metadata, body, and full patch in ONE `git show` call!
+                let parsed = try runGitShow(rev: rev, cwd: repoRoot)
+                diffText = parsed.patchBody
+                oldRef = parsed.parent
+                newRef = parsed.sha
+                resolvedSingleCommitSHA = parsed.sha
+                resolvedCommitInfo = parsed.commitInfo
+                let shortSHA = String(parsed.sha.prefix(8))
+                displaySpec = "\(shortSHA) \(parsed.subject)".trimmingCharacters(in: .whitespaces)
                 subtitle = "\(repoName) · \(shortSHA)"
             }
         } else {
@@ -254,23 +237,14 @@ public enum DiffLoader {
                 displaySpec = "Working Tree"
                 subtitle = "\(repoName) · uncommitted changes"
             } else {
-                let showOut = try runGit(
-                    [
-                        "show", "--first-parent", "-m", "--root",
-                        "--no-color", "--no-ext-diff", "--no-textconv",
-                        "--src-prefix=a/", "--dst-prefix=b/", "--find-renames",
-                        "--format=%H%x1f%P%x1f%s%x1e",
-                        "--end-of-options", "HEAD"
-                    ],
-                    cwd: repoRoot
-                )
-                let (resolved, parent, subject, patchBody) = parseGitShowOutput(showOut)
-                diffText = patchBody
-                oldRef = parent
-                newRef = resolved
-                resolvedSingleCommitSHA = resolved
-                let shortSHA = String(resolved.prefix(8))
-                displaySpec = "\(shortSHA) \(subject)".trimmingCharacters(in: .whitespaces)
+                let parsed = try runGitShow(rev: "HEAD", cwd: repoRoot)
+                diffText = parsed.patchBody
+                oldRef = parsed.parent
+                newRef = parsed.sha
+                resolvedSingleCommitSHA = parsed.sha
+                resolvedCommitInfo = parsed.commitInfo
+                let shortSHA = String(parsed.sha.prefix(8))
+                displaySpec = "\(shortSHA) \(parsed.subject)".trimmingCharacters(in: .whitespaces)
                 subtitle = "\(repoName) · HEAD (\(shortSHA))"
             }
         }
@@ -354,7 +328,8 @@ public enum DiffLoader {
             subtitle: subtitle,
             sourceDescription: "\(repoRoot) (\(effectiveRev ?? "HEAD"))",
             files: files,
-            branchContext: branchContext
+            branchContext: branchContext,
+            commitInfo: resolvedCommitInfo
         )
     }
 
@@ -478,6 +453,7 @@ public enum DiffLoader {
         let newRef: String
         let displayTitle: String
         var resolvedSingleCommitSHA: String? = nil
+        var resolvedCommitInfo: CommitInfo? = nil
         var preloadedBranchContext: BranchCommitContext? = nil
 
         if revSpec.contains("..") {
@@ -492,47 +468,29 @@ public enum DiffLoader {
                 )
             }
 
-            let showOut = try runGit(
-                [
-                    "show", "--first-parent", "-m", "--root",
-                    "--no-color", "--no-ext-diff", "--no-textconv",
-                    "--src-prefix=a/", "--dst-prefix=b/", "--find-renames",
-                    "--format=%H%x1f%P%x1f%s%x1e",
-                    "--end-of-options", firstCommit.id
-                ],
-                cwd: bareRepoPath
-            )
-            let (resolved, parent, subject, patchBody) = parseGitShowOutput(showOut)
-            diffText = patchBody
-            oldRef = parent
-            newRef = resolved
-            resolvedSingleCommitSHA = resolved
-            let shortSHA = String(resolved.prefix(8))
-            displayTitle = "\(shortSHA) \(subject)".trimmingCharacters(in: .whitespaces)
+            let parsed = try runGitShow(rev: firstCommit.id, cwd: bareRepoPath)
+            diffText = parsed.patchBody
+            oldRef = parsed.parent
+            newRef = parsed.sha
+            resolvedSingleCommitSHA = parsed.sha
+            resolvedCommitInfo = parsed.commitInfo ?? firstCommit
+            let shortSHA = String(parsed.sha.prefix(8))
+            displayTitle = "\(shortSHA) \(parsed.subject)".trimmingCharacters(in: .whitespaces)
             preloadedBranchContext = BranchCommitContext(
                 repoLocation: .remote(url: remoteURL),
                 branchName: revSpec,
-                activeCommitSHA: resolved,
+                activeCommitSHA: parsed.sha,
                 commits: rangeCommits
             )
         } else {
-            let showOut = try runGit(
-                [
-                    "show", "--first-parent", "-m", "--root",
-                    "--no-color", "--no-ext-diff", "--no-textconv",
-                    "--src-prefix=a/", "--dst-prefix=b/", "--find-renames",
-                    "--format=%H%x1f%P%x1f%s%x1e",
-                    "--end-of-options", revSpec
-                ],
-                cwd: bareRepoPath
-            )
-            let (resolved, parent, subject, patchBody) = parseGitShowOutput(showOut)
-            diffText = patchBody
-            oldRef = parent
-            newRef = resolved
-            resolvedSingleCommitSHA = resolved
-            let shortSHA = String(resolved.prefix(8))
-            displayTitle = "\(shortSHA) \(subject)".trimmingCharacters(in: .whitespaces)
+            let parsed = try runGitShow(rev: revSpec, cwd: bareRepoPath)
+            diffText = parsed.patchBody
+            oldRef = parsed.parent
+            newRef = parsed.sha
+            resolvedSingleCommitSHA = parsed.sha
+            resolvedCommitInfo = parsed.commitInfo
+            let shortSHA = String(parsed.sha.prefix(8))
+            displayTitle = "\(shortSHA) \(parsed.subject)".trimmingCharacters(in: .whitespaces)
         }
 
         let patches = UnifiedDiffParser.parse(diffText)
@@ -575,8 +533,34 @@ public enum DiffLoader {
             subtitle: "\(displayRepoName) · \(revSpec)",
             sourceDescription: sourceDescription,
             files: files,
-            branchContext: branchContext
+            branchContext: branchContext,
+            commitInfo: resolvedCommitInfo
         )
+    }
+
+    private static let gitShowFormat = "%H%x1f%h%x1f%P%x1f%s%x1f%an%x1f%ad%x1f%b%x00"
+
+    private struct ParsedGitShow {
+        let sha: String
+        let parent: String
+        let subject: String
+        let commitInfo: CommitInfo?
+        let patchBody: String
+    }
+
+    private static func runGitShow(rev: String, cwd: String) throws -> ParsedGitShow {
+        let showOut = try runGit(
+            [
+                "show", "--first-parent", "-m", "--root",
+                "--no-color", "--no-ext-diff", "--no-textconv",
+                "--src-prefix=a/", "--dst-prefix=b/", "--find-renames",
+                "--date=short",
+                "--format=\(gitShowFormat)",
+                "--end-of-options", rev
+            ],
+            cwd: cwd
+        )
+        return parseGitShowOutput(showOut)
     }
 
     /// Lists individual commits in a commit range (`a..b` or `a...b`) along the first-parent line.
@@ -601,38 +585,77 @@ public enum DiffLoader {
         }
 
         let output = try runGit(
-            ["log", "--first-parent", "--format=%H%x1f%h%x1f%s%x1f%an", "--end-of-options", logRange],
+            ["log", "-z", "--first-parent", "--date=short", "--format=%H%x1f%h%x1f%s%x1f%an%x1f%ad%x1f%b", "--end-of-options", logRange],
             cwd: cwd
         )
 
         var commits: [CommitInfo] = []
-        for rawLine in output.components(separatedBy: "\n") {
-            let line = rawLine.trimmingCharacters(in: .newlines)
-            guard !line.isEmpty else { continue }
-            let fields = line.components(separatedBy: "\u{1F}")
-            guard fields.count >= 4 else { continue }
+        for rawRecord in output.split(separator: "\0", omittingEmptySubsequences: true) {
+            let fields = String(rawRecord).components(separatedBy: "\u{1F}")
+            guard fields.count >= 5 else { continue }
+            let body = fields.count >= 6
+                ? trimCommitBody(fields.dropFirst(5).joined(separator: "\u{1F}"))
+                : ""
             commits.append(CommitInfo(
                 id: fields[0],
                 shortHash: fields[1],
                 subject: fields[2],
-                author: fields[3]
+                author: fields[3],
+                body: body,
+                date: fields[4]
             ))
         }
         return commits
     }
 
-    private static func parseGitShowOutput(_ output: String) -> (sha: String, parent: String, subject: String, patchBody: String) {
-        if let sepIdx = output.firstIndex(of: "\u{1E}") {
-            let header = String(output[..<sepIdx]).trimmingCharacters(in: .whitespacesAndNewlines)
-            let body = String(output[output.index(after: sepIdx)...])
+    private static func parseGitShowOutput(_ output: String) -> ParsedGitShow {
+        if let sepIdx = output.firstIndex(of: "\0") {
+            let header = String(output[..<sepIdx])
+            let patchBody = String(output[output.index(after: sepIdx)...])
             let fields = header.components(separatedBy: "\u{1F}")
-            let sha = fields.count > 0 ? fields[0] : ""
-            let parents = fields.count > 1 ? fields[1].split(separator: " ").map(String.init) : []
+            let sha = fields.count > 0 ? fields[0].trimmingCharacters(in: .whitespacesAndNewlines) : ""
+            let shortHash = fields.count > 1 ? fields[1].trimmingCharacters(in: .whitespacesAndNewlines) : ""
+            let parents = fields.count > 2 ? fields[2].split(separator: " ").map(String.init) : []
             let parent = parents.first ?? emptyTreeSHA
-            let subject = fields.count > 2 ? fields[2] : ""
-            return (sha, parent, subject, body)
+            let subject = fields.count > 3 ? fields[3] : ""
+            let author = fields.count > 4 ? fields[4] : ""
+            let date = fields.count > 5 ? fields[5] : ""
+            let body = fields.count > 6
+                ? trimCommitBody(fields.dropFirst(6).joined(separator: "\u{1F}"))
+                : ""
+            let commitInfo: CommitInfo? = sha.isEmpty
+                ? nil
+                : CommitInfo(
+                    id: sha,
+                    shortHash: shortHash.isEmpty ? String(sha.prefix(8)) : shortHash,
+                    subject: subject,
+                    author: author,
+                    body: body,
+                    date: date
+                )
+            return ParsedGitShow(
+                sha: sha,
+                parent: parent,
+                subject: subject,
+                commitInfo: commitInfo,
+                patchBody: patchBody
+            )
         }
-        return ("", emptyTreeSHA, "", output)
+        return ParsedGitShow(sha: "", parent: emptyTreeSHA, subject: "", commitInfo: nil, patchBody: output)
+    }
+
+    private static func trimCommitBody(_ raw: String) -> String {
+        let withoutLeadingNewlines = raw.drop(while: { $0 == "\n" || $0 == "\r" })
+        var end = withoutLeadingNewlines.endIndex
+        while end > withoutLeadingNewlines.startIndex {
+            let prev = withoutLeadingNewlines.index(before: end)
+            if withoutLeadingNewlines[prev].isWhitespace {
+                end = prev
+            } else {
+                break
+            }
+        }
+        return String(withoutLeadingNewlines[..<end])
     }
 
     /// Loads the linear (`--first-parent`) commit list around `activeCommitSHA` in ONE `git log` call.
@@ -665,7 +688,7 @@ public enum DiffLoader {
 
     private static func parseLinearLogWithBranch(ref: String, cwd: String, limit: Int) -> ([CommitInfo], String?) {
         guard let output = try? runGit(
-            ["log", "--first-parent", "-n", "\(limit)", "--format=%H%x1f%h%x1f%s%x1f%an%x1f%D", "--end-of-options", ref],
+            ["log", "-z", "--first-parent", "-n", "\(limit)", "--date=short", "--format=%H%x1f%h%x1f%s%x1f%an%x1f%ad%x1f%D%x1f%b", "--end-of-options", ref],
             cwd: cwd
         ) else {
             return ([], nil)
@@ -673,24 +696,27 @@ public enum DiffLoader {
 
         var commits: [CommitInfo] = []
         var detectedBranch: String?
-        for rawLine in output.components(separatedBy: "\n") {
-            let line = rawLine.trimmingCharacters(in: .newlines)
-            guard !line.isEmpty else { continue }
-            let fields = line.components(separatedBy: "\u{1F}")
-            guard fields.count >= 4 else { continue }
-            if detectedBranch == nil && fields.count >= 5 {
-                let deco = fields[4]
+        for rawRecord in output.split(separator: "\0", omittingEmptySubsequences: true) {
+            let fields = String(rawRecord).components(separatedBy: "\u{1F}")
+            guard fields.count >= 5 else { continue }
+            if detectedBranch == nil && fields.count >= 6 {
+                let deco = fields[5]
                 if let arrow = deco.range(of: "HEAD -> ") {
                     let after = deco[arrow.upperBound...]
                     let name = after.split(separator: ",").first.map { String($0).trimmingCharacters(in: .whitespaces) }
                     if let name, !name.isEmpty { detectedBranch = name }
                 }
             }
+            let body = fields.count >= 7
+                ? trimCommitBody(fields.dropFirst(6).joined(separator: "\u{1F}"))
+                : ""
             commits.append(CommitInfo(
                 id: fields[0],
                 shortHash: fields[1],
                 subject: fields[2],
-                author: fields[3]
+                author: fields[3],
+                body: body,
+                date: fields[4]
             ))
         }
         return (commits, detectedBranch)

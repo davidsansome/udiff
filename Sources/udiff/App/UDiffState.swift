@@ -27,6 +27,7 @@ final class DiffSession: Identifiable {
     var activeCommentTarget: CommentTarget?
     var commentDraftText: String = ""
     var highlightCache: [String: FileHighlightCache] = [:]
+    var documentRevision: Int = 0
     var highlightRevision: Int = 0
     var expansionRevision: Int = 0
     var commentRevision: Int = 0
@@ -59,6 +60,7 @@ final class DiffSession: Identifiable {
         self.commentDraftText = ""
         self.highlightCache = [:]
         self.inFlightHighlightIDs = []
+        self.documentRevision += 1
         HoverWordBroadcaster.shared.setHoveredWord(nil)
         prehighlightAllFiles()
     }
@@ -187,7 +189,7 @@ final class DiffSession: Identifiable {
         guard !targets.isEmpty else { return }
         for f in targets { inFlightHighlightIDs.insert(f.id) }
 
-        let targetDocTitle = document.title
+        let targetDocRevision = documentRevision
         DispatchQueue.global(qos: .userInitiated).async {
             final class ResultBox: @unchecked Sendable {
                 let lock = NSLock()
@@ -207,7 +209,7 @@ final class DiffSession: Identifiable {
             let ids = targets.map(\.id)
             Task { @MainActor in
                 for id in ids { self.inFlightHighlightIDs.remove(id) }
-                guard self.document.title == targetDocTitle else { return }
+                guard self.documentRevision == targetDocRevision else { return }
                 self.highlightCache.merge(finished) { _, new in new }
                 self.highlightRevision += 1
             }
@@ -459,7 +461,8 @@ final class UDiffAppState {
                         subtitle: loaded.subtitle,
                         sourceDescription: loaded.sourceDescription,
                         files: loaded.files,
-                        branchContext: preserved
+                        branchContext: preserved,
+                        commitInfo: loaded.commitInfo
                     )
                 }
                 let finalDoc = loaded

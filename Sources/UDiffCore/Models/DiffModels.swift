@@ -174,12 +174,30 @@ public struct CommitInfo: Identifiable, Hashable, Codable, Sendable {
     public let shortHash: String
     public let subject: String
     public let author: String
+    public let body: String
+    public let date: String
 
-    public init(id: String, shortHash: String, subject: String, author: String = "") {
+    public var fullDescription: String {
+        if body.isEmpty {
+            return subject
+        }
+        return "\(subject)\n\n\(body)"
+    }
+
+    public init(
+        id: String,
+        shortHash: String,
+        subject: String,
+        author: String = "",
+        body: String = "",
+        date: String = ""
+    ) {
         self.id = id
         self.shortHash = shortHash
         self.subject = subject
         self.author = author
+        self.body = body
+        self.date = date
     }
 }
 
@@ -213,22 +231,33 @@ public struct DiffDocument: Sendable {
     public let sourceDescription: String
     public let files: [FileDiff]
     public let branchContext: BranchCommitContext?
+    public let commitInfo: CommitInfo?
 
     public var totalAdded: Int { files.reduce(0) { $0 + $1.addedCount } }
     public var totalDeleted: Int { files.reduce(0) { $0 + $1.deletedCount } }
+
+    public var activeCommit: CommitInfo? {
+        if let commitInfo { return commitInfo }
+        if let branchContext {
+            return branchContext.commits.first(where: { $0.id == branchContext.activeCommitSHA })
+        }
+        return nil
+    }
 
     public init(
         title: String,
         subtitle: String? = nil,
         sourceDescription: String,
         files: [FileDiff],
-        branchContext: BranchCommitContext? = nil
+        branchContext: BranchCommitContext? = nil,
+        commitInfo: CommitInfo? = nil
     ) {
         self.title = title
         self.subtitle = subtitle
         self.sourceDescription = sourceDescription
         self.files = files
         self.branchContext = branchContext
+        self.commitInfo = commitInfo
     }
 }
 

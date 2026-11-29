@@ -165,8 +165,14 @@ struct MainWindowView: View {
                     }
                     .padding(.top, 2)
                 }
+                .frame(maxWidth: .infinity, alignment: .leading)
                 .padding(.horizontal, 12)
                 .padding(.vertical, 10)
+                .contentShape(Rectangle())
+                .commitDescriptionHover(
+                    id: "header-\(session.id)-\(session.document.activeCommit?.id ?? "")",
+                    commit: session.document.activeCommit
+                )
 
                 Divider()
 
@@ -178,6 +184,7 @@ struct MainWindowView: View {
                         BranchCommitsPane(
                             branch: branch,
                             onSelectCommit: { sha in
+                                scrollToFileID = nil
                                 state.selectCommit(in: session, commitSHA: sha)
                             }
                         )
@@ -194,6 +201,7 @@ struct MainWindowView: View {
                     session: session,
                     contextLines: session.contextLinesOverride ?? state.contextLines,
                     fontSize: state.fontSize,
+                    documentRevision: session.documentRevision,
                     highlightRevision: session.highlightRevision,
                     expansionRevision: session.expansionRevision,
                     commentRevision: session.commentRevision,
@@ -359,7 +367,9 @@ private struct BranchCommitsPane: View {
                             )
                             .id(commit.id)
                             .contentShape(Rectangle())
+                            .commitDescriptionHover(id: "commit-row-\(commit.id)", commit: commit)
                             .onTapGesture {
+                                CommitHoverPopupController.shared.dismiss()
                                 onSelectCommit(commit.id)
                             }
                         }

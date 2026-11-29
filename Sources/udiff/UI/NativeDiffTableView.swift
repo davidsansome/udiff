@@ -26,6 +26,7 @@ struct NativeDiffTableView: NSViewRepresentable {
     let session: DiffSession
     let contextLines: Int
     let fontSize: CGFloat
+    let documentRevision: Int
     let highlightRevision: Int
     let expansionRevision: Int
     let commentRevision: Int
@@ -65,6 +66,7 @@ struct NativeDiffTableView: NSViewRepresentable {
             session: session,
             contextLines: contextLines,
             fontSize: fontSize,
+            documentRevision: documentRevision,
             highlightRevision: highlightRevision,
             expansionRevision: expansionRevision,
             commentRevision: commentRevision
@@ -74,15 +76,22 @@ struct NativeDiffTableView: NSViewRepresentable {
 
     func updateNSView(_ scrollView: NSScrollView, context: Context) {
         context.coordinator.scrollToFileIDBinding = $scrollToFileID
-        context.coordinator.sync(
+        let didChangeDoc = context.coordinator.sync(
             session: session,
             contextLines: contextLines,
             fontSize: fontSize,
+            documentRevision: documentRevision,
             highlightRevision: highlightRevision,
             expansionRevision: expansionRevision,
             commentRevision: commentRevision
         )
-        if let targetID = scrollToFileID {
+        if didChangeDoc {
+            if scrollToFileID != nil {
+                DispatchQueue.main.async {
+                    scrollToFileID = nil
+                }
+            }
+        } else if let targetID = scrollToFileID {
             context.coordinator.scrollToFile(id: targetID)
         }
     }
@@ -111,6 +120,7 @@ struct NativeDiffTableView: NSViewRepresentable {
         private var lastCommentRevision: Int = -1
 
         private var isProgrammaticScroll = false
+        private var scrollAnimationGeneration: Int = 0
         private var lastFocusCheckTime: CFAbsoluteTime = 0
         nonisolated(unsafe) private var scrollObserver: NSObjectProtocol?
 
@@ -142,16 +152,19 @@ struct NativeDiffTableView: NSViewRepresentable {
             }
         }
 
+        @discardableResult
         func sync(
             session: DiffSession,
             contextLines: Int,
             fontSize: CGFloat,
+            documentRevision: Int,
             highlightRevision: Int,
             expansionRevision: Int,
             commentRevision: Int
-        ) {
-            let docKey = "\(session.id)|\(session.document.title)|\(session.document.files.count)|\(session.document.branchContext?.activeCommitSHA ?? "")"
-            let structureChanged = docKey != lastDocID
+        ) -> Bool {
+            let docKey = "\(session.id)|\(documentRevision)"
+            let docChanged = docKey != lastDocID
+            let structureChanged = docChanged
                 || contextLines != lastContextLines
                 || expansionRevision != lastExpansionRevision
                 || commentRevision != lastCommentRevision
@@ -162,9 +175,8 @@ struct NativeDiffTableView: NSViewRepresentable {
             self.contextLines = contextLines
             self.fontSize = fontSize
 
-            guard structureChanged || fontChanged || highlightsChanged else { return }
+            guard structureChanged || fontChanged || highlightsChanged else { return false }
 
-            let docChanged = docKey != lastDocID
             lastDocID = docKey
             lastContextLines = contextLines
             lastFontSize = fontSize
@@ -173,20 +185,48 @@ struct NativeDiffTableView: NSViewRepresentable {
             lastCommentRevision = commentRevision
 
             if structureChanged || fontChanged {
-                let savedOriginY = scrollView?.contentView.bounds.origin.y ?? 0
-                rebuildFlatRows()
-                tableView?.reloadData()
                 if docChanged {
-                    scrollView?.contentView.scroll(to: .zero)
-                    scrollView?.reflectScrolledClipView(scrollView!.contentView)
-                } else if savedOriginY > 0 {
-                    scrollView?.contentView.scroll(to: NSPoint(x: 0, y: savedOriginY))
-                    scrollView?.reflectScrolledClipView(scrollView!.contentView)
+                    scrollAnimationGeneration += 1
+                    isProgrammaticScroll = true
+                    defer { isProgrammaticScroll = false }
+
+                    // Cancel any in-flight scroll animation and scroll to top before reloadData
+                    // so NSTableView populates rows starting at 0, then lay out and pin to top again.
+                    scrollToTop()
+                    rebuildFlatRows()
+                    tableView?.reloadData()
+                    tableView?.layoutSubtreeIfNeeded()
+                    scrollToTop()
+                } else {
+                    rebuildFlatRows()
+                    tableView?.reloadData()
+                    tableView?.layoutSubtreeIfNeeded()
+                    if let scrollView {
+                        let clipView = scrollView.contentView
+                        let clampedOrigin = clipView.constrainBoundsRect(clipView.bounds).origin
+                        if clampedOrigin != clipView.bounds.origin {
+                            clipView.scroll(to: clampedOrigin)
+                            scrollView.reflectScrolledClipView(clipView)
+                        }
+                    }
                 }
             } else if highlightsChanged {
                 // Only repaint visible code rows in-place — zero reloadData, zero scroll jump!
                 refreshVisibleCodeCells()
             }
+            return docChanged
+        }
+
+        private func scrollToTop() {
+            guard let scrollView else { return }
+            let clipView = scrollView.contentView
+            let topOrigin = NSPoint(x: 0, y: -scrollView.contentInsets.top)
+            NSAnimationContext.runAnimationGroup { ctx in
+                ctx.duration = 0
+                clipView.animator().setBoundsOrigin(topOrigin)
+            }
+            clipView.scroll(to: topOrigin)
+            scrollView.reflectScrolledClipView(clipView)
         }
 
         private func refreshVisibleCodeCells() {
@@ -299,6 +339,8 @@ struct NativeDiffTableView: NSViewRepresentable {
                 scrollToFileIDBinding.wrappedValue = nil
                 return
             }
+            scrollAnimationGeneration += 1
+            let generation = scrollAnimationGeneration
             isProgrammaticScroll = true
             let rect = tableView.rect(ofRow: rowIdx)
             NSAnimationContext.runAnimationGroup { ctx in
@@ -307,6 +349,7 @@ struct NativeDiffTableView: NSViewRepresentable {
                 scrollView.contentView.animator().setBoundsOrigin(NSPoint(x: 0, y: rect.minY))
             } completionHandler: {
                 Task { @MainActor in
+                    guard self.scrollAnimationGeneration == generation else { return }
                     self.isProgrammaticScroll = false
                     if self.scrollToFileIDBinding.wrappedValue == id {
                         self.scrollToFileIDBinding.wrappedValue = nil

@@ -241,12 +241,25 @@ final class UDiffCoreTests: XCTestCase {
 
         try "fn main() {\n    println!(\"v2\");\n    println!(\"extra\");\n}\n".write(to: fileURL, atomically: true, encoding: .utf8)
         _ = try DiffLoader.runGit(["add", "."], cwd: tempDir.path)
-        _ = try DiffLoader.runGit(["commit", "-m", "Update to v2"], cwd: tempDir.path)
+        let v2Message = """
+        Update to v2
+
+        Refactored main output to include extra diagnostics.
+
+          - Prints v2 banner
+          - Prints extra line
+        """
+        _ = try DiffLoader.runGit(["commit", "-m", v2Message], cwd: tempDir.path)
 
         let secondFile = tempDir.appendingPathComponent("helper.rs")
         try "pub fn help() {}\n".write(to: secondFile, atomically: true, encoding: .utf8)
         _ = try DiffLoader.runGit(["add", "."], cwd: tempDir.path)
-        _ = try DiffLoader.runGit(["commit", "-m", "Add helper"], cwd: tempDir.path)
+        let helperMessage = """
+        Add helper
+
+        Introduces helper module for shared utilities.
+        """
+        _ = try DiffLoader.runGit(["commit", "-m", helperMessage], cwd: tempDir.path)
 
         // Commit range should list each commit individually and display the newest commit's diff (not merged)
         let doc = try DiffLoader.load(source: .gitLocal(repoPath: tempDir.path, revSpec: "HEAD~2..HEAD"))
@@ -258,6 +271,14 @@ final class UDiffCoreTests: XCTestCase {
         XCTAssertEqual(rangeBranch.branchName, "HEAD~2..HEAD")
         XCTAssertEqual(rangeBranch.commits.map(\.subject), ["Add helper", "Update to v2"])
         XCTAssertEqual(rangeBranch.activeCommitSHA, rangeBranch.commits[0].id)
+        XCTAssertEqual(rangeBranch.commits[0].body, "Introduces helper module for shared utilities.")
+        XCTAssertEqual(
+            rangeBranch.commits[1].body,
+            "Refactored main output to include extra diagnostics.\n\n  - Prints v2 banner\n  - Prints extra line"
+        )
+        XCTAssertFalse(rangeBranch.commits[0].date.isEmpty)
+        XCTAssertEqual(doc.activeCommit?.id, rangeBranch.commits[0].id)
+        XCTAssertEqual(doc.activeCommit?.fullDescription, "Add helper\n\nIntroduces helper module for shared utilities.")
 
         // Single commit load should populate linear branch commit list with active commit in place
         let singleDoc = try DiffLoader.load(source: .gitLocal(repoPath: tempDir.path, revSpec: "HEAD~1"))
@@ -269,6 +290,25 @@ final class UDiffCoreTests: XCTestCase {
         XCTAssertEqual(branch.activeCommitSHA, branch.commits[1].id)
         XCTAssertFalse(branch.commits[1].shortHash.isEmpty)
         XCTAssertEqual(branch.commits[1].author, "UDiff Test")
+        XCTAssertEqual(
+            branch.commits[1].body,
+            "Refactored main output to include extra diagnostics.\n\n  - Prints v2 banner\n  - Prints extra line"
+        )
+        XCTAssertEqual(branch.commits[2].body, "")
+        XCTAssertEqual(branch.commits[2].fullDescription, "Initial commit")
+        XCTAssertEqual(singleDoc.activeCommit?.body, branch.commits[1].body)
+
+        // Single commit without branchContext still populates commitInfo / activeCommit
+        let noBranchDoc = try DiffLoader.load(
+            source: .gitLocal(repoPath: tempDir.path, revSpec: "HEAD~1"),
+            includeBranchContext: false
+        )
+        XCTAssertNil(noBranchDoc.branchContext)
+        XCTAssertEqual(noBranchDoc.activeCommit?.subject, "Update to v2")
+        XCTAssertEqual(
+            noBranchDoc.activeCommit?.body,
+            "Refactored main output to include extra diagnostics.\n\n  - Prints v2 banner\n  - Prints extra line"
+        )
     }
 
     // MARK: - Remote URL Parsing
