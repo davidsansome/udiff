@@ -178,6 +178,22 @@ final class UDiffAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate 
         editMenu.addItem(withTitle: "Copy", action: #selector(NSText.copy(_:)), keyEquivalent: "c")
         editMenu.addItem(withTitle: "Paste", action: #selector(NSText.paste(_:)), keyEquivalent: "v")
         editMenu.addItem(withTitle: "Select All", action: #selector(NSText.selectAll(_:)), keyEquivalent: "a")
+        editMenu.addItem(NSMenuItem.separator())
+
+        let findSubmenuItem = NSMenuItem(title: "Find", action: nil, keyEquivalent: "")
+        let findSubmenu = NSMenu(title: "Find")
+        let findItem = NSMenuItem(title: "Find…", action: #selector(findAction), keyEquivalent: "f")
+        findItem.target = self
+        findSubmenu.addItem(findItem)
+        let findNextItem = NSMenuItem(title: "Find Next", action: #selector(findNextAction), keyEquivalent: "g")
+        findNextItem.target = self
+        findSubmenu.addItem(findNextItem)
+        let findPrevItem = NSMenuItem(title: "Find Previous", action: #selector(findPreviousAction), keyEquivalent: "G")
+        findPrevItem.target = self
+        findSubmenu.addItem(findPrevItem)
+        findSubmenuItem.submenu = findSubmenu
+        editMenu.addItem(findSubmenuItem)
+
         editMenuItem.submenu = editMenu
 
         NSApp.mainMenu = mainMenu
@@ -185,6 +201,27 @@ final class UDiffAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate 
 
     @objc private func openDiffAction() {
         state.showOpenSheet = true
+    }
+
+    @objc private func findAction() {
+        guard !state.showOpenSheet,
+              let session = state.activeSession,
+              !session.document.files.isEmpty else { return }
+        state.findController.openFind()
+    }
+
+    @objc private func findNextAction() {
+        guard !state.showOpenSheet,
+              let session = state.activeSession,
+              !session.document.files.isEmpty else { return }
+        state.findController.findNext()
+    }
+
+    @objc private func findPreviousAction() {
+        guard !state.showOpenSheet,
+              let session = state.activeSession,
+              !session.document.files.isEmpty else { return }
+        state.findController.findPrevious()
     }
 }
 

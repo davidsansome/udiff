@@ -32,10 +32,14 @@ struct NativeDiffTableView: NSViewRepresentable {
     let highlightRevision: Int
     let expansionRevision: Int
     let commentRevision: Int
+    let findController: DiffFindController
+    let isFindPresented: Bool
+    let findQuery: String
+    let findCaseSensitive: Bool
     @Binding var scrollToFileID: String?
 
     func makeCoordinator() -> Coordinator {
-        Coordinator(session: session, scrollToFileID: $scrollToFileID)
+        Coordinator(session: session, findController: findController, scrollToFileID: $scrollToFileID)
     }
 
     func makeNSView(context: Context) -> NSScrollView {
@@ -46,7 +50,7 @@ struct NativeDiffTableView: NSViewRepresentable {
         scrollView.drawsBackground = true
         scrollView.backgroundColor = UDiffTheme.canvasBg
 
-        let tableView = NSTableView()
+        let tableView = DiffNSTableView()
         tableView.headerView = nil
         tableView.rowSizeStyle = .custom
         tableView.intercellSpacing = NSSize(width: 0, height: 0)
@@ -54,6 +58,7 @@ struct NativeDiffTableView: NSViewRepresentable {
         tableView.backgroundColor = UDiffTheme.canvasBg
         tableView.usesAutomaticRowHeights = false
         tableView.columnAutoresizingStyle = .uniformColumnAutoresizingStyle
+        tableView.selectionDelegate = context.coordinator
 
         let column = NSTableColumn(identifier: NSUserInterfaceItemIdentifier("diffColumn"))
         column.resizingMask = .autoresizingMask
@@ -71,7 +76,11 @@ struct NativeDiffTableView: NSViewRepresentable {
             documentRevision: documentRevision,
             highlightRevision: highlightRevision,
             expansionRevision: expansionRevision,
-            commentRevision: commentRevision
+            commentRevision: commentRevision,
+            findController: findController,
+            isFindPresented: isFindPresented,
+            findQuery: findQuery,
+            findCaseSensitive: findCaseSensitive
         )
         return scrollView
     }
@@ -85,7 +94,11 @@ struct NativeDiffTableView: NSViewRepresentable {
             documentRevision: documentRevision,
             highlightRevision: highlightRevision,
             expansionRevision: expansionRevision,
-            commentRevision: commentRevision
+            commentRevision: commentRevision,
+            findController: findController,
+            isFindPresented: isFindPresented,
+            findQuery: findQuery,
+            findCaseSensitive: findCaseSensitive
         )
         if didChangeDoc {
             if scrollToFileID != nil {
@@ -101,15 +114,23 @@ struct NativeDiffTableView: NSViewRepresentable {
     // MARK: - Coordinator (NSTableViewDataSource + Delegate)
 
     @MainActor
-    final class Coordinator: NSObject, NSTableViewDataSource, NSTableViewDelegate {
+    final class Coordinator: NSObject, NSTableViewDataSource, NSTableViewDelegate, DiffTableSelectionDelegate {
+        private enum DragMode {
+            case character
+            case word(anchorRow: Int, anchorRange: CharacterRange)
+            case line(anchorRow: Int)
+        }
+
         private var session: DiffSession
+        private var findController: DiffFindController
         var scrollToFileIDBinding: Binding<String?>
 
         private weak var scrollView: NSScrollView?
-        private weak var tableView: NSTableView?
+        private weak var tableView: DiffNSTableView?
 
         private var flatRows: [FlatDiffRow] = []
         private var fileStartRowIndex: [String: Int] = [:]
+        private var fileCodeRowRange: [String: ClosedRange<Int>] = [:]
         private var fileYRange: [(fileID: String, minY: CGFloat, maxY: CGFloat)] = []
         private var fontSize: CGFloat = 11.0
         private var contextLines: Int = 6
@@ -120,25 +141,70 @@ struct NativeDiffTableView: NSViewRepresentable {
         private var lastHighlightRevision: Int = -1
         private var lastExpansionRevision: Int = -1
         private var lastCommentRevision: Int = -1
+        private var lastFindPresented: Bool = false
+        private var lastFindQuery: String = ""
+        private var lastFindCaseSensitive: Bool = false
+
+        private var selection: DiffTextSelection?
+        private var isDraggingSelection = false
+        private var dragMode: DragMode = .character
+        private var lastDragWindowPoint: NSPoint = .zero
+        nonisolated(unsafe) private var autoscrollTimer: Timer?
+
+        private var findResult: DiffFindResult = .empty
+        private var activeFindMatchIndex: Int? = nil
+        private var findGeneration: Int = 0
+        private var isFindPending: Bool = false
+        nonisolated(unsafe) private var findDebounceWorkItem: DispatchWorkItem?
 
         private var isProgrammaticScroll = false
         private var scrollAnimationGeneration: Int = 0
         private var lastFocusCheckTime: CFAbsoluteTime = 0
         nonisolated(unsafe) private var scrollObserver: NSObjectProtocol?
+        nonisolated(unsafe) private var windowKeyObserver: NSObjectProtocol?
+        nonisolated(unsafe) private var windowResignObserver: NSObjectProtocol?
 
-        init(session: DiffSession, scrollToFileID: Binding<String?>) {
+        init(session: DiffSession, findController: DiffFindController, scrollToFileID: Binding<String?>) {
             self.session = session
+            self.findController = findController
             self.scrollToFileIDBinding = scrollToFileID
             super.init()
+            wireFindController(findController)
         }
 
         deinit {
+            autoscrollTimer?.invalidate()
+            findDebounceWorkItem?.cancel()
             if let scrollObserver {
                 NotificationCenter.default.removeObserver(scrollObserver)
             }
+            if let windowKeyObserver {
+                NotificationCenter.default.removeObserver(windowKeyObserver)
+            }
+            if let windowResignObserver {
+                NotificationCenter.default.removeObserver(windowResignObserver)
+            }
         }
 
-        func attach(scrollView: NSScrollView, tableView: NSTableView) {
+        private func wireFindController(_ controller: DiffFindController) {
+            controller.onNext = { [weak self] in
+                self?.stepFind(forward: true)
+            }
+            controller.onPrevious = { [weak self] in
+                self?.stepFind(forward: false)
+            }
+            controller.onClose = { [weak self] in
+                self?.clearFindHighlights()
+                if let tv = self?.tableView {
+                    tv.window?.makeFirstResponder(tv)
+                }
+            }
+            controller.selectedSingleLineTextProvider = { [weak self] in
+                self?.selectedSingleLineText()
+            }
+        }
+
+        func attach(scrollView: NSScrollView, tableView: DiffNSTableView) {
             self.scrollView = scrollView
             self.tableView = tableView
 
@@ -152,6 +218,24 @@ struct NativeDiffTableView: NSViewRepresentable {
                     self?.handleScrollBoundsChanged()
                 }
             }
+            windowKeyObserver = NotificationCenter.default.addObserver(
+                forName: NSWindow.didBecomeKeyNotification,
+                object: nil,
+                queue: .main
+            ) { [weak self] _ in
+                MainActor.assumeIsolated {
+                    self?.refreshVisibleSelectionState()
+                }
+            }
+            windowResignObserver = NotificationCenter.default.addObserver(
+                forName: NSWindow.didResignKeyNotification,
+                object: nil,
+                queue: .main
+            ) { [weak self] _ in
+                MainActor.assumeIsolated {
+                    self?.refreshVisibleSelectionState()
+                }
+            }
         }
 
         @discardableResult
@@ -162,8 +246,17 @@ struct NativeDiffTableView: NSViewRepresentable {
             documentRevision: Int,
             highlightRevision: Int,
             expansionRevision: Int,
-            commentRevision: Int
+            commentRevision: Int,
+            findController: DiffFindController,
+            isFindPresented: Bool,
+            findQuery: String,
+            findCaseSensitive: Bool
         ) -> Bool {
+            if self.findController !== findController {
+                self.findController = findController
+                wireFindController(findController)
+            }
+
             let docKey = "\(session.id)|\(documentRevision)"
             let docChanged = docKey != lastDocID
             let structureChanged = docChanged
@@ -172,12 +265,15 @@ struct NativeDiffTableView: NSViewRepresentable {
                 || commentRevision != lastCommentRevision
             let fontChanged = fontSize != lastFontSize
             let highlightsChanged = highlightRevision != lastHighlightRevision
+            let findChanged = isFindPresented != lastFindPresented
+                || findQuery != lastFindQuery
+                || findCaseSensitive != lastFindCaseSensitive
 
             self.session = session
             self.contextLines = contextLines
             self.fontSize = fontSize
 
-            guard structureChanged || fontChanged || highlightsChanged else { return false }
+            guard structureChanged || fontChanged || highlightsChanged || findChanged else { return false }
 
             lastDocID = docKey
             lastContextLines = contextLines
@@ -185,8 +281,18 @@ struct NativeDiffTableView: NSViewRepresentable {
             lastHighlightRevision = highlightRevision
             lastExpansionRevision = expansionRevision
             lastCommentRevision = commentRevision
+            lastFindPresented = isFindPresented
+            lastFindQuery = findQuery
+            lastFindCaseSensitive = findCaseSensitive
 
             if structureChanged || fontChanged {
+                if structureChanged {
+                    stopAutoscroll()
+                    isDraggingSelection = false
+                    selection = nil
+                    findResult = .empty
+                    activeFindMatchIndex = nil
+                }
                 if docChanged {
                     scrollAnimationGeneration += 1
                     isProgrammaticScroll = true
@@ -196,11 +302,21 @@ struct NativeDiffTableView: NSViewRepresentable {
                     // so NSTableView populates rows starting at 0, then lay out and pin to top again.
                     scrollToTop()
                     rebuildFlatRows()
+                    if isFindPresented {
+                        recomputeFind(scrollToMatch: false, deferControllerUpdate: true)
+                    } else {
+                        clearFindHighlights(deferControllerUpdate: true)
+                    }
                     tableView?.reloadData()
                     tableView?.layoutSubtreeIfNeeded()
                     scrollToTop()
                 } else {
                     rebuildFlatRows()
+                    if isFindPresented {
+                        recomputeFind(scrollToMatch: false, deferControllerUpdate: true)
+                    } else {
+                        clearFindHighlights(deferControllerUpdate: true)
+                    }
                     tableView?.reloadData()
                     tableView?.layoutSubtreeIfNeeded()
                     if let scrollView {
@@ -212,9 +328,18 @@ struct NativeDiffTableView: NSViewRepresentable {
                         }
                     }
                 }
-            } else if highlightsChanged {
-                // Only repaint visible code rows in-place — zero reloadData, zero scroll jump!
-                refreshVisibleCodeCells()
+            } else {
+                if highlightsChanged {
+                    // Only repaint built code rows in-place — zero reloadData, zero scroll jump!
+                    refreshVisibleCodeCells()
+                }
+                if findChanged {
+                    if isFindPresented {
+                        recomputeFind(scrollToMatch: true, deferControllerUpdate: true)
+                    } else {
+                        clearFindHighlights(deferControllerUpdate: true)
+                    }
+                }
             }
             return docChanged
         }
@@ -233,15 +358,14 @@ struct NativeDiffTableView: NSViewRepresentable {
 
         private func refreshVisibleCodeCells() {
             guard let tableView else { return }
-            let visibleRange = tableView.rows(in: tableView.visibleRect)
-            guard visibleRange.location != NSNotFound, visibleRange.length > 0 else { return }
-            for rowIdx in visibleRange.location..<(visibleRange.location + visibleRange.length) {
-                guard rowIdx < flatRows.count,
-                      case .codeRow(let file, let row) = flatRows[rowIdx],
-                      let cell = tableView.view(atColumn: 0, row: rowIdx, makeIfNecessary: false) as? CodeRowCellView else {
-                    continue
+            tableView.enumerateAvailableRowViews { [weak self] rowView, rowIdx in
+                guard let self,
+                      rowIdx < self.flatRows.count,
+                      case .codeRow(let file, let row) = self.flatRows[rowIdx],
+                      let cell = rowView.view(atColumn: 0) as? CodeRowCellView else {
+                    return
                 }
-                let cache = session.highlightCache[file.id]
+                let cache = self.session.highlightCache[file.id]
                 let oldTokens = row.oldLineNumber.flatMap { cache?.oldLineTokens[$0] } ?? []
                 let newTokens = row.newLineNumber.flatMap { cache?.newLineTokens[$0] } ?? []
                 cell.updateTokens(oldTokens: oldTokens, newTokens: newTokens)
@@ -251,6 +375,7 @@ struct NativeDiffTableView: NSViewRepresentable {
         private func rebuildFlatRows() {
             var rows: [FlatDiffRow] = []
             var startMap: [String: Int] = [:]
+            var codeRangeMap: [String: ClosedRange<Int>] = [:]
             var ranges: [(String, CGFloat, CGFloat)] = []
 
             let codeRowH = ceil(fontSize * 1.55)
@@ -271,6 +396,9 @@ struct NativeDiffTableView: NSViewRepresentable {
                 rows.append(.fileHeader(file))
                 currentY += 36
 
+                var firstCodeRow: Int?
+                var lastCodeRow: Int?
+
                 if file.status == .binary {
                     rows.append(.binaryPlaceholder(file))
                     currentY += 44
@@ -285,6 +413,9 @@ struct NativeDiffTableView: NSViewRepresentable {
                     for item in items {
                         switch item {
                         case .row(let sbsRow):
+                            let rowIdx = rows.count
+                            if firstCodeRow == nil { firstCodeRow = rowIdx }
+                            lastCodeRow = rowIdx
                             rows.append(.codeRow(file: file, row: sbsRow))
                             currentY += codeRowH
 
@@ -320,6 +451,10 @@ struct NativeDiffTableView: NSViewRepresentable {
                     }
                 }
 
+                if let firstCodeRow, let lastCodeRow {
+                    codeRangeMap[file.id] = firstCodeRow...lastCodeRow
+                }
+
                 // Rounded bottom cap for the file card
                 rows.append(.fileCardFooter)
                 currentY += 8
@@ -331,7 +466,680 @@ struct NativeDiffTableView: NSViewRepresentable {
             rows.append(.fileSpacer)
             self.flatRows = rows
             self.fileStartRowIndex = startMap
+            self.fileCodeRowRange = codeRangeMap
             self.fileYRange = ranges
+        }
+
+        // MARK: - Find in Diff
+
+        private func publishFindStateToController(deferUpdate: Bool) {
+            if deferUpdate {
+                DispatchQueue.main.async { [weak self] in
+                    guard let self else { return }
+                    let count = self.findResult.matches.count
+                    let active = self.activeFindMatchIndex
+                    if self.findController.matchCount != count { self.findController.matchCount = count }
+                    if self.findController.activeMatchIndex != active { self.findController.activeMatchIndex = active }
+                }
+            } else {
+                let count = findResult.matches.count
+                let active = activeFindMatchIndex
+                if findController.matchCount != count { findController.matchCount = count }
+                if findController.activeMatchIndex != active { findController.activeMatchIndex = active }
+            }
+        }
+
+        private func recomputeFind(scrollToMatch: Bool, deferControllerUpdate: Bool = false) {
+            findDebounceWorkItem?.cancel()
+            findDebounceWorkItem = nil
+            findGeneration += 1
+            let generation = findGeneration
+
+            let query = findController.query
+            let caseSensitive = findController.caseSensitive
+            guard findController.isPresented, !query.isEmpty else {
+                findResult = .empty
+                activeFindMatchIndex = nil
+                publishFindStateToController(deferUpdate: deferControllerUpdate)
+                refreshVisibleFindState()
+                return
+            }
+
+            var searchable: [DiffFindEngine.SearchableRow] = []
+            searchable.reserveCapacity(flatRows.count)
+            for (idx, flatRow) in flatRows.enumerated() {
+                if case .codeRow(_, let sbsRow) = flatRow {
+                    searchable.append(DiffFindEngine.SearchableRow(
+                        rowIndex: idx,
+                        kind: sbsRow.kind,
+                        oldText: sbsRow.oldText,
+                        newText: sbsRow.newText
+                    ))
+                }
+            }
+
+            // Fast synchronous path for normal diffs; debounced background search for very large diffs
+            if searchable.count <= 1500 {
+                isFindPending = false
+                let result = DiffFindEngine.search(query: query, caseSensitive: caseSensitive, in: searchable)
+                applyFindResult(result, scrollToMatch: scrollToMatch, deferControllerUpdate: deferControllerUpdate)
+            } else {
+                isFindPending = true
+                let rowsSnapshot = searchable
+                let work = DispatchWorkItem { [weak self] in
+                    guard let coordinator = self else { return }
+                    DispatchQueue.global(qos: .userInitiated).async { [weak coordinator] in
+                        let result = DiffFindEngine.search(query: query, caseSensitive: caseSensitive, in: rowsSnapshot)
+                        Task { @MainActor [weak coordinator] in
+                            guard let coordinator, coordinator.findGeneration == generation, coordinator.findController.isPresented else { return }
+                            coordinator.applyFindResult(result, scrollToMatch: scrollToMatch, deferControllerUpdate: false)
+                        }
+                    }
+                }
+                findDebounceWorkItem = work
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.08, execute: work)
+            }
+        }
+
+        private func applyFindResult(_ result: DiffFindResult, scrollToMatch: Bool, deferControllerUpdate: Bool) {
+            isFindPending = false
+            findResult = result
+            if findResult.matches.isEmpty {
+                activeFindMatchIndex = nil
+                publishFindStateToController(deferUpdate: deferControllerUpdate)
+                refreshVisibleFindState()
+                return
+            }
+
+            let targetIndex: Int?
+            if scrollToMatch {
+                let topRow = topVisibleRowIndex()
+                targetIndex = findResult.firstMatchIndex(atOrAfterRow: topRow)
+            } else if let existing = activeFindMatchIndex, existing < findResult.matches.count {
+                targetIndex = existing
+            } else {
+                let topRow = topVisibleRowIndex()
+                targetIndex = findResult.firstMatchIndex(atOrAfterRow: topRow)
+            }
+
+            activeFindMatchIndex = targetIndex
+            publishFindStateToController(deferUpdate: deferControllerUpdate)
+            refreshVisibleFindState()
+            if scrollToMatch, let idx = targetIndex {
+                scrollToRowCentered(findResult.matches[idx].rowIndex)
+            }
+        }
+
+        private func stepFind(forward: Bool) {
+            guard !isFindPending else { return }
+            guard !findResult.matches.isEmpty else {
+                recomputeFind(scrollToMatch: true)
+                return
+            }
+            let nextIdx = forward
+                ? findResult.nextMatchIndex(after: activeFindMatchIndex)
+                : findResult.previousMatchIndex(before: activeFindMatchIndex)
+            activeFindMatchIndex = nextIdx
+            publishFindStateToController(deferUpdate: false)
+            refreshVisibleFindState()
+            if let nextIdx {
+                scrollToRowCentered(findResult.matches[nextIdx].rowIndex)
+            }
+        }
+
+        private func clearFindHighlights(deferControllerUpdate: Bool = false) {
+            findDebounceWorkItem?.cancel()
+            findDebounceWorkItem = nil
+            isFindPending = false
+            findGeneration += 1
+            findResult = .empty
+            activeFindMatchIndex = nil
+            publishFindStateToController(deferUpdate: deferControllerUpdate)
+            refreshVisibleFindState()
+        }
+
+        private func refreshVisibleFindState() {
+            guard let tableView else { return }
+            let activeIdx = activeFindMatchIndex
+            tableView.enumerateAvailableRowViews { [weak self] rowView, rowIdx in
+                guard let self,
+                      rowIdx < self.flatRows.count,
+                      case .codeRow(_, let sbsRow) = self.flatRows[rowIdx],
+                      let cell = rowView.view(atColumn: 0) as? CodeRowCellView else {
+                    return
+                }
+                cell.updateFindMatches(
+                    oldMatches: self.findResult.oldMatchesByRow[rowIdx] ?? [],
+                    newMatches: self.findResult.newMatchesByRow[rowIdx] ?? [],
+                    activeOld: self.findResult.activeRange(forRow: rowIdx, side: .old, rowKind: sbsRow.kind, activeMatchIndex: activeIdx),
+                    activeNew: self.findResult.activeRange(forRow: rowIdx, side: .new, rowKind: sbsRow.kind, activeMatchIndex: activeIdx)
+                )
+            }
+        }
+
+        private func topVisibleRowIndex() -> Int {
+            guard let tableView else { return 0 }
+            let range = tableView.rows(in: tableView.visibleRect)
+            return range.location == NSNotFound ? 0 : range.location
+        }
+
+        private func scrollToRowCentered(_ rowIdx: Int) {
+            guard let tableView, let scrollView, rowIdx >= 0, rowIdx < flatRows.count else { return }
+            let rowRect = tableView.rect(ofRow: rowIdx)
+            let clipView = scrollView.contentView
+            let visRect = clipView.bounds
+
+            // Only scroll if the row is outside the comfortable middle band of the viewport
+            let margin = min(visRect.height * 0.18, 90)
+            if rowRect.minY >= visRect.minY + margin && rowRect.maxY <= visRect.maxY - margin {
+                return
+            }
+
+            let targetY = rowRect.midY - visRect.height / 2.0
+            let constrained = clipView.constrainBoundsRect(NSRect(origin: NSPoint(x: 0, y: targetY), size: visRect.size)).origin
+
+            scrollAnimationGeneration += 1
+            let generation = scrollAnimationGeneration
+            isProgrammaticScroll = true
+            NSAnimationContext.runAnimationGroup { ctx in
+                ctx.duration = 0.16
+                ctx.timingFunction = CAMediaTimingFunction(name: .easeInEaseOut)
+                clipView.animator().setBoundsOrigin(constrained)
+            } completionHandler: {
+                Task { @MainActor in
+                    guard self.scrollAnimationGeneration == generation else { return }
+                    self.isProgrammaticScroll = false
+                }
+            }
+        }
+
+        // MARK: - Text Selection (Single-line & Multiline)
+
+        private var isSelectionEmphasized: Bool {
+            guard let tableView, let window = tableView.window else { return false }
+            return window.isKeyWindow && window.firstResponder === tableView
+        }
+
+        var hasSelection: Bool {
+            guard let selection, !selection.isEmpty else { return false }
+            let s = max(0, selection.start.rowIndex)
+            let e = min(flatRows.count - 1, selection.end.rowIndex)
+            guard s <= e else { return false }
+            for idx in s...e {
+                guard case .codeRow(let file, let sbsRow) = flatRows[idx],
+                      file.id == selection.fileID else { continue }
+                let text = (selection.side == .old) ? sbsRow.oldText : sbsRow.newText
+                if let text {
+                    if selection.isSingleLine {
+                        return !text.isEmpty && selection.start.column < selection.end.column
+                    }
+                    return true
+                }
+            }
+            return false
+        }
+
+        var canSelectAll: Bool {
+            !fileCodeRowRange.isEmpty
+        }
+
+        func tableViewFocusDidChange() {
+            refreshVisibleSelectionState()
+        }
+
+        func handleEscapeKey() -> Bool {
+            if findController.isPresented {
+                findController.closeFind()
+                return true
+            }
+            if selection != nil {
+                applySelection(nil)
+                return true
+            }
+            return false
+        }
+
+        func copySelection() {
+            guard let text = extractSelectedText(), !text.isEmpty else { return }
+            NSPasteboard.general.clearContents()
+            NSPasteboard.general.setString(text, forType: .string)
+        }
+
+        func selectAllInActiveFile() {
+            let targetFileID = selection?.fileID
+                ?? session.selectedFileID
+                ?? session.document.files.first?.id
+            guard let fileID = targetFileID,
+                  let range = fileCodeRowRange[fileID] else { return }
+            let side: DiffSide
+            if let existingSide = selection?.side {
+                side = existingSide
+            } else if let file = session.document.files.first(where: { $0.id == fileID }), file.status == .deleted {
+                side = .old
+            } else {
+                // Fall back to .old if no rows in range have newText
+                let hasNew = (range.lowerBound...range.upperBound).contains { idx in
+                    if case .codeRow(_, let r) = flatRows[idx] { return r.newText != nil }
+                    return false
+                }
+                side = hasNew ? .new : .old
+            }
+            let endLen = expandedLength(ofRow: range.upperBound, side: side)
+            let newSel = DiffTextSelection(
+                fileID: fileID,
+                side: side,
+                anchor: DiffTextPosition(rowIndex: range.lowerBound, column: 0),
+                head: DiffTextPosition(rowIndex: range.upperBound, column: endLen)
+            )
+            applySelection(newSel)
+        }
+
+        private func selectedSingleLineText() -> String? {
+            guard let selection, !selection.isEmpty, selection.isSingleLine else { return nil }
+            let text = extractSelectedText()
+            guard let text, !text.isEmpty, !text.contains("\n") else { return nil }
+            return text
+        }
+
+        private func extractSelectedText() -> String? {
+            guard let selection, !selection.isEmpty else { return nil }
+            let s = selection.start.rowIndex
+            let e = selection.end.rowIndex
+            guard s >= 0, e < flatRows.count, s <= e else { return nil }
+
+            var sliceRows: [(rowIndex: Int, fileID: String, oldText: String?, newText: String?)] = []
+            sliceRows.reserveCapacity(e - s + 1)
+            for idx in s...e {
+                if case .codeRow(let file, let sbsRow) = flatRows[idx] {
+                    sliceRows.append((idx, file.id, sbsRow.oldText, sbsRow.newText))
+                }
+            }
+            return selection.extractText(from: sliceRows)
+        }
+
+        func handleMouseDown(event: NSEvent) -> Bool {
+            guard let tableView else { return false }
+            let pt = tableView.convert(event.locationInWindow, from: nil)
+            let rowIdx = tableView.row(at: pt)
+            guard rowIdx >= 0, rowIdx < flatRows.count,
+                  case .codeRow(let file, _) = flatRows[rowIdx],
+                  let hit = hitTestCodeArea(tablePoint: pt, rowIndex: rowIdx) else {
+                // Clicked outside code area — clear selection
+                if selection != nil {
+                    applySelection(nil)
+                }
+                return false
+            }
+
+            tableView.window?.makeFirstResponder(tableView)
+            HoverWordBroadcaster.shared.setHoveredWord(nil)
+
+            let pos = DiffTextPosition(rowIndex: rowIdx, column: hit.column)
+            let clickCount = event.clickCount
+
+            if clickCount == 1 && event.modifierFlags.contains(.shift),
+               let existing = selection,
+               existing.fileID == file.id,
+               existing.side == hit.side {
+                let extended = DiffTextSelection(
+                    fileID: existing.fileID,
+                    side: existing.side,
+                    anchor: existing.anchor,
+                    head: pos
+                )
+                dragMode = .character
+                isDraggingSelection = true
+                lastDragWindowPoint = event.locationInWindow
+                applySelection(extended)
+                return true
+            }
+
+            if clickCount == 2 {
+                let expanded = expandedText(ofRow: rowIdx, side: hit.side)
+                let charIdx = characterIndex(atTableX: pt.x, rowIndex: rowIdx, side: hit.side)
+                if let wordRange = DiffTextSelection.wordRange(atUTF16Offset: charIdx, in: expanded) {
+                    let wordSel = DiffTextSelection(
+                        fileID: file.id,
+                        side: hit.side,
+                        anchor: DiffTextPosition(rowIndex: rowIdx, column: wordRange.location),
+                        head: DiffTextPosition(rowIndex: rowIdx, column: wordRange.end)
+                    )
+                    dragMode = .word(anchorRow: rowIdx, anchorRange: wordRange)
+                    isDraggingSelection = true
+                    lastDragWindowPoint = event.locationInWindow
+                    applySelection(wordSel)
+                    return true
+                }
+            }
+
+            if clickCount >= 3 {
+                let len = expandedLength(ofRow: rowIdx, side: hit.side)
+                let lineSel = DiffTextSelection(
+                    fileID: file.id,
+                    side: hit.side,
+                    anchor: DiffTextPosition(rowIndex: rowIdx, column: 0),
+                    head: DiffTextPosition(rowIndex: rowIdx, column: len)
+                )
+                dragMode = .line(anchorRow: rowIdx)
+                isDraggingSelection = true
+                lastDragWindowPoint = event.locationInWindow
+                applySelection(lineSel)
+                return true
+            }
+
+            let newSel = DiffTextSelection(fileID: file.id, side: hit.side, anchor: pos, head: pos)
+            dragMode = .character
+            isDraggingSelection = true
+            lastDragWindowPoint = event.locationInWindow
+            applySelection(newSel)
+            return true
+        }
+
+        func handleMouseDragged(event: NSEvent) -> Bool {
+            guard isDraggingSelection, selection != nil else { return false }
+            lastDragWindowPoint = event.locationInWindow
+            updateDrag(atWindowPoint: event.locationInWindow)
+            updateAutoscrollTimer(forWindowPoint: event.locationInWindow)
+            return true
+        }
+
+        func handleMouseUp(event: NSEvent) -> Bool {
+            guard isDraggingSelection else { return false }
+            stopAutoscroll()
+            isDraggingSelection = false
+            if let sel = selection, sel.isEmpty {
+                applySelection(nil)
+            }
+            return true
+        }
+
+        private func updateDrag(atWindowPoint windowPoint: NSPoint) {
+            guard let tableView, let currentSel = selection else { return }
+            let pt = tableView.convert(windowPoint, from: nil)
+            guard let pos = clampedPosition(forTablePoint: pt, fileID: currentSel.fileID, side: currentSel.side) else {
+                return
+            }
+
+            let updated: DiffTextSelection
+            switch dragMode {
+            case .character:
+                updated = DiffTextSelection(
+                    fileID: currentSel.fileID,
+                    side: currentSel.side,
+                    anchor: currentSel.anchor,
+                    head: pos
+                )
+
+            case .word(let anchorRow, let anchorRange):
+                let expanded = expandedText(ofRow: pos.rowIndex, side: currentSel.side)
+                let charIdx = characterIndex(atTableX: pt.x, rowIndex: pos.rowIndex, side: currentSel.side)
+                let targetRange = DiffTextSelection.wordRange(atUTF16Offset: charIdx, in: expanded)
+                    ?? CharacterRange(location: pos.column, length: 0)
+                let anchorStartPos = DiffTextPosition(rowIndex: anchorRow, column: anchorRange.location)
+                let anchorEndPos = DiffTextPosition(rowIndex: anchorRow, column: anchorRange.end)
+                let targetStartPos = DiffTextPosition(rowIndex: pos.rowIndex, column: targetRange.location)
+                let targetEndPos = DiffTextPosition(rowIndex: pos.rowIndex, column: targetRange.end)
+                if targetStartPos < anchorStartPos {
+                    updated = DiffTextSelection(fileID: currentSel.fileID, side: currentSel.side, anchor: anchorEndPos, head: targetStartPos)
+                } else {
+                    updated = DiffTextSelection(fileID: currentSel.fileID, side: currentSel.side, anchor: anchorStartPos, head: targetEndPos)
+                }
+
+            case .line(let anchorRow):
+                let anchorLen = expandedLength(ofRow: anchorRow, side: currentSel.side)
+                let targetLen = expandedLength(ofRow: pos.rowIndex, side: currentSel.side)
+                if pos.rowIndex < anchorRow {
+                    updated = DiffTextSelection(
+                        fileID: currentSel.fileID,
+                        side: currentSel.side,
+                        anchor: DiffTextPosition(rowIndex: anchorRow, column: anchorLen),
+                        head: DiffTextPosition(rowIndex: pos.rowIndex, column: 0)
+                    )
+                } else {
+                    updated = DiffTextSelection(
+                        fileID: currentSel.fileID,
+                        side: currentSel.side,
+                        anchor: DiffTextPosition(rowIndex: anchorRow, column: 0),
+                        head: DiffTextPosition(rowIndex: pos.rowIndex, column: targetLen)
+                    )
+                }
+            }
+
+            applySelection(updated)
+        }
+
+        private func updateAutoscrollTimer(forWindowPoint windowPoint: NSPoint) {
+            guard let scrollView else { return }
+            let clipPt = scrollView.contentView.convert(windowPoint, from: nil)
+            let vis = scrollView.contentView.bounds
+            let needsScroll = clipPt.y < vis.minY || clipPt.y > vis.maxY
+            if needsScroll {
+                if autoscrollTimer == nil {
+                    autoscrollTimer = Timer.scheduledTimer(withTimeInterval: 1.0 / 60.0, repeats: true) { [weak self] _ in
+                        Task { @MainActor in
+                            self?.performAutoscrollTick()
+                        }
+                    }
+                }
+            } else {
+                stopAutoscroll()
+            }
+        }
+
+        private func performAutoscrollTick() {
+            guard isDraggingSelection, let scrollView else {
+                stopAutoscroll()
+                return
+            }
+            let clipView = scrollView.contentView
+            let clipPt = clipView.convert(lastDragWindowPoint, from: nil)
+            let vis = clipView.bounds
+            var deltaY: CGFloat = 0
+            if clipPt.y < vis.minY {
+                deltaY = max(-24, (clipPt.y - vis.minY) * 0.35)
+            } else if clipPt.y > vis.maxY {
+                deltaY = min(24, (clipPt.y - vis.maxY) * 0.35)
+            }
+            guard deltaY != 0 else {
+                stopAutoscroll()
+                return
+            }
+            let proposed = NSRect(origin: NSPoint(x: vis.origin.x, y: vis.origin.y + deltaY), size: vis.size)
+            let constrained = clipView.constrainBoundsRect(proposed).origin
+            if constrained != vis.origin {
+                clipView.scroll(to: constrained)
+                scrollView.reflectScrolledClipView(clipView)
+                updateDrag(atWindowPoint: lastDragWindowPoint)
+            }
+        }
+
+        private func stopAutoscroll() {
+            autoscrollTimer?.invalidate()
+            autoscrollTimer = nil
+        }
+
+        private func hitTestCodeArea(tablePoint pt: NSPoint, rowIndex: Int) -> (side: DiffSide, column: Int)? {
+            guard let tableView else { return nil }
+            let cellRect = tableView.frameOfCell(atColumn: 0, row: rowIndex)
+            let xInCell = pt.x - cellRect.minX
+            let cardLeft = kCardHorizontalInset
+            let cardWidth = max(0, cellRect.width - kCardHorizontalInset * 2)
+            let localX = xInCell - cardLeft
+            guard localX >= 0 && localX <= cardWidth else { return nil }
+            let halfW = floor(cardWidth / 2.0)
+            let gutterWidth: CGFloat = 48.0
+
+            let side: DiffSide
+            if localX >= gutterWidth && localX < halfW {
+                side = .old
+            } else if localX >= halfW + 1 + gutterWidth && localX <= cardWidth {
+                side = .new
+            } else {
+                return nil
+            }
+
+            let col = columnOffset(atTableX: pt.x, rowIndex: rowIndex, side: side)
+            return (side, col)
+        }
+
+        private func clampedPosition(forTablePoint pt: NSPoint, fileID: String, side: DiffSide) -> DiffTextPosition? {
+            guard let tableView, let fileRange = fileCodeRowRange[fileID] else { return nil }
+            let firstRect = tableView.rect(ofRow: fileRange.lowerBound)
+            let lastRect = tableView.rect(ofRow: fileRange.upperBound)
+
+            if pt.y < firstRect.minY {
+                return DiffTextPosition(rowIndex: fileRange.lowerBound, column: 0)
+            }
+            if pt.y >= lastRect.maxY {
+                return DiffTextPosition(rowIndex: fileRange.upperBound, column: expandedLength(ofRow: fileRange.upperBound, side: side))
+            }
+
+            var targetRow = tableView.row(at: pt)
+            if targetRow < 0 {
+                targetRow = pt.y < firstRect.minY ? fileRange.lowerBound : fileRange.upperBound
+            }
+            targetRow = max(fileRange.lowerBound, min(targetRow, fileRange.upperBound))
+
+            // If dragging over a non-code row (divider or inline comment) inside the file, snap to nearest code row
+            if case .codeRow(let f, _) = flatRows[targetRow], f.id == fileID {
+                let col = columnOffset(atTableX: pt.x, rowIndex: targetRow, side: side)
+                return DiffTextPosition(rowIndex: targetRow, column: col)
+            }
+
+            // Search nearest code row within fileRange
+            var up = targetRow - 1
+            var down = targetRow + 1
+            while up >= fileRange.lowerBound || down <= fileRange.upperBound {
+                if up >= fileRange.lowerBound, case .codeRow(let f, _) = flatRows[up], f.id == fileID {
+                    return DiffTextPosition(rowIndex: up, column: expandedLength(ofRow: up, side: side))
+                }
+                if down <= fileRange.upperBound, case .codeRow(let f, _) = flatRows[down], f.id == fileID {
+                    return DiffTextPosition(rowIndex: down, column: 0)
+                }
+                up -= 1
+                down += 1
+            }
+            return nil
+        }
+
+        private func columnOffset(atTableX tableX: CGFloat, rowIndex: Int, side: DiffSide) -> Int {
+            guard let tableView else { return 0 }
+            if let cell = tableView.view(atColumn: 0, row: rowIndex, makeIfNecessary: false) as? CodeRowCellView {
+                let xInCell = cell.convert(NSPoint(x: tableX, y: 0), from: tableView).x
+                return cell.columnOffset(forLocalX: xInCell, side: side)
+            }
+            let cellRect = tableView.frameOfCell(atColumn: 0, row: rowIndex)
+            let xInCell = tableX - cellRect.minX
+            let cardLeft = kCardHorizontalInset
+            let cardWidth = max(0, cellRect.width - kCardHorizontalInset * 2)
+            let halfW = floor(cardWidth / 2.0)
+            let gutterWidth: CGFloat = 48.0
+            let textLeftPadding: CGFloat = 4.0
+            let codeOriginX = (side == .old)
+                ? (cardLeft + gutterWidth + textLeftPadding)
+                : (cardLeft + halfW + 1 + gutterWidth + textLeftPadding)
+            let advance = FontMetricsCache.metrics(for: fontSize).advance
+            let expLen = expandedLength(ofRow: rowIndex, side: side)
+            guard advance > 0 else { return 0 }
+            let raw = Int(round((xInCell - codeOriginX) / advance))
+            return max(0, min(raw, expLen))
+        }
+
+        private func characterIndex(atTableX tableX: CGFloat, rowIndex: Int, side: DiffSide) -> Int {
+            guard let tableView else { return 0 }
+            if let cell = tableView.view(atColumn: 0, row: rowIndex, makeIfNecessary: false) as? CodeRowCellView {
+                let xInCell = cell.convert(NSPoint(x: tableX, y: 0), from: tableView).x
+                return cell.characterIndex(forLocalX: xInCell, side: side)
+            }
+            let cellRect = tableView.frameOfCell(atColumn: 0, row: rowIndex)
+            let xInCell = tableX - cellRect.minX
+            let cardLeft = kCardHorizontalInset
+            let cardWidth = max(0, cellRect.width - kCardHorizontalInset * 2)
+            let halfW = floor(cardWidth / 2.0)
+            let gutterWidth: CGFloat = 48.0
+            let textLeftPadding: CGFloat = 4.0
+            let codeOriginX = (side == .old)
+                ? (cardLeft + gutterWidth + textLeftPadding)
+                : (cardLeft + halfW + 1 + gutterWidth + textLeftPadding)
+            let advance = FontMetricsCache.metrics(for: fontSize).advance
+            let expLen = expandedLength(ofRow: rowIndex, side: side)
+            guard advance > 0, expLen > 0 else { return 0 }
+            let raw = Int(floor((xInCell - codeOriginX) / advance))
+            return max(0, min(raw, expLen - 1))
+        }
+
+        private func expandedText(ofRow rowIndex: Int, side: DiffSide) -> String {
+            guard rowIndex >= 0, rowIndex < flatRows.count,
+                  case .codeRow(_, let sbsRow) = flatRows[rowIndex] else { return "" }
+            let raw = (side == .old) ? (sbsRow.oldText ?? "") : (sbsRow.newText ?? "")
+            return TabExpansion.expand(raw)
+        }
+
+        private func expandedLength(ofRow rowIndex: Int, side: DiffSide) -> Int {
+            (expandedText(ofRow: rowIndex, side: side) as NSString).length
+        }
+
+        private func applySelection(_ newSelection: DiffTextSelection?) {
+            let oldSel = selection
+            guard oldSel != newSelection else { return }
+            selection = newSelection
+
+            guard let tableView else { return }
+
+            let minAffected: Int
+            let maxAffected: Int
+            switch (oldSel, newSelection) {
+            case (let o?, let n?):
+                minAffected = min(o.start.rowIndex, n.start.rowIndex)
+                maxAffected = max(o.end.rowIndex, n.end.rowIndex)
+            case (let o?, nil):
+                minAffected = o.start.rowIndex
+                maxAffected = o.end.rowIndex
+            case (nil, let n?):
+                minAffected = n.start.rowIndex
+                maxAffected = n.end.rowIndex
+            case (nil, nil):
+                return
+            }
+
+            let emphasized = isSelectionEmphasized
+            tableView.enumerateAvailableRowViews { [weak self] rowView, rowIdx in
+                guard let self,
+                      rowIdx >= minAffected && rowIdx <= maxAffected,
+                      rowIdx < self.flatRows.count,
+                      case .codeRow(let file, let sbsRow) = self.flatRows[rowIdx],
+                      let cell = rowView.view(atColumn: 0) as? CodeRowCellView else {
+                    return
+                }
+                let oldLen = (TabExpansion.expand(sbsRow.oldText ?? "") as NSString).length
+                let newLen = (TabExpansion.expand(sbsRow.newText ?? "") as NSString).length
+                let oldSlice = newSelection?.slice(forRow: rowIdx, fileID: file.id, side: .old, expandedUTF16Length: oldLen)
+                let newSlice = newSelection?.slice(forRow: rowIdx, fileID: file.id, side: .new, expandedUTF16Length: newLen)
+                cell.updateSelection(oldSlice: oldSlice, newSlice: newSlice, isEmphasized: emphasized)
+            }
+        }
+
+        private func refreshVisibleSelectionState() {
+            guard let selection, !selection.isEmpty, let tableView else { return }
+            let lo = selection.start.rowIndex
+            let hi = selection.end.rowIndex
+            let emphasized = isSelectionEmphasized
+            tableView.enumerateAvailableRowViews { [weak self] rowView, rowIdx in
+                guard let self,
+                      rowIdx >= lo && rowIdx <= hi,
+                      rowIdx < self.flatRows.count,
+                      case .codeRow(let file, let sbsRow) = self.flatRows[rowIdx],
+                      let cell = rowView.view(atColumn: 0) as? CodeRowCellView else {
+                    return
+                }
+                let oldLen = (TabExpansion.expand(sbsRow.oldText ?? "") as NSString).length
+                let newLen = (TabExpansion.expand(sbsRow.newText ?? "") as NSString).length
+                cell.updateSelection(
+                    oldSlice: selection.slice(forRow: rowIdx, fileID: file.id, side: .old, expandedUTF16Length: oldLen),
+                    newSlice: selection.slice(forRow: rowIdx, fileID: file.id, side: .new, expandedUTF16Length: newLen),
+                    isEmphasized: emphasized
+                )
+            }
         }
 
         private func estimatedCommentHeight(_ body: String) -> CGFloat {
@@ -430,12 +1238,24 @@ struct NativeDiffTableView: NSViewRepresentable {
                 let cache = session.highlightCache[file.id]
                 let oldTokens = sbsRow.oldLineNumber.flatMap { cache?.oldLineTokens[$0] } ?? []
                 let newTokens = sbsRow.newLineNumber.flatMap { cache?.newLineTokens[$0] } ?? []
+                let oldLen = (TabExpansion.expand(sbsRow.oldText ?? "") as NSString).length
+                let newLen = (TabExpansion.expand(sbsRow.newText ?? "") as NSString).length
+                let oldSlice = selection?.slice(forRow: row, fileID: file.id, side: .old, expandedUTF16Length: oldLen)
+                let newSlice = selection?.slice(forRow: row, fileID: file.id, side: .new, expandedUTF16Length: newLen)
+                let activeIdx = activeFindMatchIndex
                 let t0 = CFAbsoluteTimeGetCurrent()
                 cell.configure(
                     row: sbsRow,
                     oldTokens: oldTokens,
                     newTokens: newTokens,
                     fontSize: fontSize,
+                    oldSelectionSlice: oldSlice,
+                    newSelectionSlice: newSlice,
+                    isSelectionEmphasized: isSelectionEmphasized,
+                    oldFindMatches: findResult.oldMatchesByRow[row] ?? [],
+                    newFindMatches: findResult.newMatchesByRow[row] ?? [],
+                    activeOldFindMatch: findResult.activeRange(forRow: row, side: .old, rowKind: sbsRow.kind, activeMatchIndex: activeIdx),
+                    activeNewFindMatch: findResult.activeRange(forRow: row, side: .new, rowKind: sbsRow.kind, activeMatchIndex: activeIdx),
                     onAddComment: { [weak self] side, lineNumber, snippet in
                         self?.session.beginComment(
                             file: file,
@@ -609,6 +1429,100 @@ private final class CardFooterCellView: NSView {
     }
 }
 
+// MARK: - Selection-Aware NSTableView Subclass
+
+@MainActor
+protocol DiffTableSelectionDelegate: AnyObject {
+    var hasSelection: Bool { get }
+    var canSelectAll: Bool { get }
+    func handleMouseDown(event: NSEvent) -> Bool
+    func handleMouseDragged(event: NSEvent) -> Bool
+    func handleMouseUp(event: NSEvent) -> Bool
+    func handleEscapeKey() -> Bool
+    func copySelection()
+    func selectAllInActiveFile()
+    func tableViewFocusDidChange()
+}
+
+final class DiffNSTableView: NSTableView {
+    weak var selectionDelegate: DiffTableSelectionDelegate?
+
+    override var acceptsFirstResponder: Bool { true }
+
+    override func becomeFirstResponder() -> Bool {
+        let ok = super.becomeFirstResponder()
+        if ok {
+            selectionDelegate?.tableViewFocusDidChange()
+        }
+        return ok
+    }
+
+    override func resignFirstResponder() -> Bool {
+        let ok = super.resignFirstResponder()
+        if ok {
+            selectionDelegate?.tableViewFocusDidChange()
+        }
+        return ok
+    }
+
+    override func mouseDown(with event: NSEvent) {
+        if selectionDelegate?.handleMouseDown(event: event) == true {
+            return
+        }
+        super.mouseDown(with: event)
+    }
+
+    override func mouseDragged(with event: NSEvent) {
+        if selectionDelegate?.handleMouseDragged(event: event) == true {
+            return
+        }
+        super.mouseDragged(with: event)
+    }
+
+    override func mouseUp(with event: NSEvent) {
+        if selectionDelegate?.handleMouseUp(event: event) == true {
+            return
+        }
+        super.mouseUp(with: event)
+    }
+
+    override func keyDown(with event: NSEvent) {
+        if event.keyCode == 53, selectionDelegate?.handleEscapeKey() == true {
+            return
+        }
+        super.keyDown(with: event)
+    }
+
+    @objc func copy(_ sender: Any?) {
+        selectionDelegate?.copySelection()
+    }
+
+    @objc override func selectAll(_ sender: Any?) {
+        selectionDelegate?.selectAllInActiveFile()
+    }
+
+    override func validateUserInterfaceItem(_ item: NSValidatedUserInterfaceItem) -> Bool {
+        if item.action == #selector(copy(_:)) {
+            return selectionDelegate?.hasSelection ?? false
+        }
+        if item.action == #selector(selectAll(_:)) {
+            return selectionDelegate?.canSelectAll ?? false
+        }
+        return super.validateUserInterfaceItem(item)
+    }
+
+    override func menu(for event: NSEvent) -> NSMenu? {
+        if selectionDelegate?.hasSelection == true {
+            let menu = NSMenu()
+            let copyItem = NSMenuItem(title: "Copy", action: #selector(copy(_:)), keyEquivalent: "c")
+            copyItem.target = self
+            menu.addItem(copyItem)
+            return menu
+        }
+        return super.menu(for: event)
+    }
+}
+
 // MARK: - Native AppKit Dual-Pane Code Row Cell (120fps CoreText + Recycled!)
 
 final class CodeRowCellView: NSView {
@@ -629,6 +1543,15 @@ final class CodeRowCellView: NSView {
     private var hoveredWord: String?
     private var oldHoverMatches: [CharacterRange] = []
     private var newHoverMatches: [CharacterRange] = []
+
+    private var oldSelectionSlice: DiffRowSelectionSlice?
+    private var newSelectionSlice: DiffRowSelectionSlice?
+    private var isSelectionEmphasized: Bool = true
+
+    private var oldFindMatches: [CharacterRange] = []
+    private var newFindMatches: [CharacterRange] = []
+    private var activeOldFindMatch: CharacterRange?
+    private var activeNewFindMatch: CharacterRange?
 
     private let gutterWidth: CGFloat = 48.0
     private let textLeftPadding: CGFloat = 4.0
@@ -656,11 +1579,45 @@ final class CodeRowCellView: NSView {
         needsDisplay = true
     }
 
+    override func resetCursorRects() {
+        super.resetCursorRects()
+        let h = bounds.height
+        let cardLeft = kCardHorizontalInset
+        let cardWidth = max(0, bounds.width - kCardHorizontalInset * 2)
+        guard cardWidth > gutterWidth * 2 else { return }
+        let halfW = floor(cardWidth / 2.0)
+
+        if row?.oldLineNumber != nil {
+            addCursorRect(NSRect(x: cardLeft, y: 0, width: gutterWidth, height: h), cursor: .pointingHand)
+        }
+        let oldCodeW = max(0, halfW - gutterWidth)
+        if oldCodeW > 0 {
+            addCursorRect(NSRect(x: cardLeft + gutterWidth, y: 0, width: oldCodeW, height: h), cursor: .iBeam)
+        }
+
+        let rightOrigin = cardLeft + halfW + 1
+        let rightWidth = max(0, cardWidth - halfW - 1)
+        if row?.newLineNumber != nil {
+            addCursorRect(NSRect(x: rightOrigin, y: 0, width: gutterWidth, height: h), cursor: .pointingHand)
+        }
+        let newCodeW = max(0, rightWidth - gutterWidth)
+        if newCodeW > 0 {
+            addCursorRect(NSRect(x: rightOrigin + gutterWidth, y: 0, width: newCodeW, height: h), cursor: .iBeam)
+        }
+    }
+
     func configure(
         row: SideBySideRow,
         oldTokens: [SyntaxToken],
         newTokens: [SyntaxToken],
         fontSize: CGFloat,
+        oldSelectionSlice: DiffRowSelectionSlice?,
+        newSelectionSlice: DiffRowSelectionSlice?,
+        isSelectionEmphasized: Bool,
+        oldFindMatches: [CharacterRange],
+        newFindMatches: [CharacterRange],
+        activeOldFindMatch: CharacterRange?,
+        activeNewFindMatch: CharacterRange?,
         onAddComment: @escaping (DiffSide, Int, String) -> Void
     ) {
         self.onAddComment = onAddComment
@@ -668,6 +1625,13 @@ final class CodeRowCellView: NSView {
         let rowChanged = self.row != row
         let fontChanged = self.fontSize != fontSize
         let tokensChanged = self.oldTokens != oldTokens || self.newTokens != newTokens
+        let selectionChanged = self.oldSelectionSlice != oldSelectionSlice
+            || self.newSelectionSlice != newSelectionSlice
+            || self.isSelectionEmphasized != isSelectionEmphasized
+        let findChanged = self.oldFindMatches != oldFindMatches
+            || self.newFindMatches != newFindMatches
+            || self.activeOldFindMatch != activeOldFindMatch
+            || self.activeNewFindMatch != activeNewFindMatch
 
         if rowChanged {
             self.row = row
@@ -675,18 +1639,30 @@ final class CodeRowCellView: NSView {
             let nText = row.newText ?? ""
             self.oldHasTabs = oText.contains("\t")
             self.newHasTabs = nText.contains("\t")
-            self.oldExpanded = oldHasTabs ? oText.replacingOccurrences(of: "\t", with: "    ") : oText
-            self.newExpanded = newHasTabs ? nText.replacingOccurrences(of: "\t", with: "    ") : nText
+            self.oldExpanded = oldHasTabs ? TabExpansion.expand(oText) : oText
+            self.newExpanded = newHasTabs ? TabExpansion.expand(nText) : nText
             recomputeHoverMatches()
         }
         self.oldTokens = oldTokens
         self.newTokens = newTokens
         self.fontSize = fontSize
+        self.oldSelectionSlice = oldSelectionSlice
+        self.newSelectionSlice = newSelectionSlice
+        self.isSelectionEmphasized = isSelectionEmphasized
+        self.oldFindMatches = oldFindMatches
+        self.newFindMatches = newFindMatches
+        self.activeOldFindMatch = activeOldFindMatch
+        self.activeNewFindMatch = activeNewFindMatch
 
         if rowChanged || fontChanged || tokensChanged {
             cachedOldCTLine = nil
             cachedNewCTLine = nil
             needsDisplay = true
+        } else if selectionChanged || findChanged {
+            needsDisplay = true
+        }
+        if rowChanged {
+            window?.invalidateCursorRects(for: self)
         }
     }
 
@@ -696,6 +1672,37 @@ final class CodeRowCellView: NSView {
         self.newTokens = newTokens
         cachedOldCTLine = nil
         cachedNewCTLine = nil
+        needsDisplay = true
+    }
+
+    func updateSelection(
+        oldSlice: DiffRowSelectionSlice?,
+        newSlice: DiffRowSelectionSlice?,
+        isEmphasized: Bool
+    ) {
+        guard oldSelectionSlice != oldSlice
+            || newSelectionSlice != newSlice
+            || isSelectionEmphasized != isEmphasized else { return }
+        oldSelectionSlice = oldSlice
+        newSelectionSlice = newSlice
+        isSelectionEmphasized = isEmphasized
+        needsDisplay = true
+    }
+
+    func updateFindMatches(
+        oldMatches: [CharacterRange],
+        newMatches: [CharacterRange],
+        activeOld: CharacterRange?,
+        activeNew: CharacterRange?
+    ) {
+        guard oldFindMatches != oldMatches
+            || newFindMatches != newMatches
+            || activeOldFindMatch != activeOld
+            || activeNewFindMatch != activeNew else { return }
+        oldFindMatches = oldMatches
+        newFindMatches = newMatches
+        activeOldFindMatch = activeOld
+        activeNewFindMatch = activeNew
         needsDisplay = true
     }
 
@@ -718,6 +1725,96 @@ final class CodeRowCellView: NSView {
         newHoverMatches = newExpanded.contains(word) ? WordMatcher.occurrences(of: word, in: newExpanded) : []
     }
 
+    func columnOffset(forLocalX xInRow: CGFloat, side: DiffSide) -> Int {
+        let cardLeft = kCardHorizontalInset
+        let cardWidth = max(0, bounds.width - kCardHorizontalInset * 2)
+        let halfW = floor(cardWidth / 2.0)
+        let codeOriginX = (side == .old)
+            ? (cardLeft + gutterWidth + textLeftPadding)
+            : (cardLeft + halfW + 1 + gutterWidth + textLeftPadding)
+        let expanded = (side == .old) ? oldExpanded : newExpanded
+        let maxLen = (expanded as NSString).length
+        guard maxLen > 0 else { return 0 }
+
+        let relX = xInRow - codeOriginX
+        if relX <= 0 { return 0 }
+
+        let line: CTLine
+        if side == .old {
+            if let cached = cachedOldCTLine {
+                line = cached
+            } else {
+                let built = buildCTLine(expanded: oldExpanded, original: row?.oldText ?? "", hasTabs: oldHasTabs, tokens: oldTokens)
+                cachedOldCTLine = built
+                line = built
+            }
+        } else {
+            if let cached = cachedNewCTLine {
+                line = cached
+            } else {
+                let built = buildCTLine(expanded: newExpanded, original: row?.newText ?? "", hasTabs: newHasTabs, tokens: newTokens)
+                cachedNewCTLine = built
+                line = built
+            }
+        }
+
+        let idx = CTLineGetStringIndexForPosition(line, CGPoint(x: relX, y: 0))
+        if idx == kCFNotFound {
+            let advance = FontMetricsCache.metrics(for: fontSize).advance
+            guard advance > 0 else { return maxLen }
+            return max(0, min(Int(round(relX / advance)), maxLen))
+        }
+        return max(0, min(idx, maxLen))
+    }
+
+    func characterIndex(forLocalX xInRow: CGFloat, side: DiffSide) -> Int {
+        let cardLeft = kCardHorizontalInset
+        let cardWidth = max(0, bounds.width - kCardHorizontalInset * 2)
+        let halfW = floor(cardWidth / 2.0)
+        let codeOriginX = (side == .old)
+            ? (cardLeft + gutterWidth + textLeftPadding)
+            : (cardLeft + halfW + 1 + gutterWidth + textLeftPadding)
+        let expanded = (side == .old) ? oldExpanded : newExpanded
+        let maxLen = (expanded as NSString).length
+        guard maxLen > 0 else { return 0 }
+
+        let relX = xInRow - codeOriginX
+        if relX <= 0 { return 0 }
+
+        let line: CTLine
+        if side == .old {
+            if let cached = cachedOldCTLine {
+                line = cached
+            } else {
+                let built = buildCTLine(expanded: oldExpanded, original: row?.oldText ?? "", hasTabs: oldHasTabs, tokens: oldTokens)
+                cachedOldCTLine = built
+                line = built
+            }
+        } else {
+            if let cached = cachedNewCTLine {
+                line = cached
+            } else {
+                let built = buildCTLine(expanded: newExpanded, original: row?.newText ?? "", hasTabs: newHasTabs, tokens: newTokens)
+                cachedNewCTLine = built
+                line = built
+            }
+        }
+
+        let idx = CTLineGetStringIndexForPosition(line, CGPoint(x: relX, y: 0))
+        if idx == kCFNotFound {
+            let advance = FontMetricsCache.metrics(for: fontSize).advance
+            guard advance > 0 else { return maxLen - 1 }
+            return max(0, min(Int(floor(relX / advance)), maxLen - 1))
+        }
+        // CTLineGetStringIndexForPosition rounds to the nearest caret boundary;
+        // step back 1 when the caret boundary lies to the right of relX so we return the hit character.
+        var charIdx = idx
+        if charIdx > 0 && CTLineGetOffsetForStringIndex(line, charIdx, nil) > relX {
+            charIdx -= 1
+        }
+        return max(0, min(charIdx, maxLen - 1))
+    }
+
     func wordAtWindowPoint(_ windowPoint: NSPoint) -> String? {
         let p = convert(windowPoint, from: nil)
         let cardLeft = kCardHorizontalInset
@@ -725,18 +1822,14 @@ final class CodeRowCellView: NSView {
         guard p.x >= cardLeft && p.x <= cardLeft + cardWidth else { return nil }
         let localX = p.x - cardLeft
         let halfW = floor(cardWidth / 2.0)
-        let advance = FontMetricsCache.metrics(for: fontSize).advance
-        guard advance > 0 else { return nil }
 
         if localX < halfW {
-            let x = localX - gutterWidth - textLeftPadding
-            guard x >= 0 else { return nil }
-            let col = Int(floor(x / advance))
+            guard localX >= gutterWidth + textLeftPadding else { return nil }
+            let col = characterIndex(forLocalX: p.x, side: .old)
             return WordMatcher.word(atUTF16Offset: col, in: oldExpanded)
         } else {
-            let x = (localX - halfW - 1.0) - gutterWidth - textLeftPadding
-            guard x >= 0 else { return nil }
-            let col = Int(floor(x / advance))
+            guard localX >= halfW + 1.0 + gutterWidth + textLeftPadding else { return nil }
+            let col = characterIndex(forLocalX: p.x, side: .new)
             return WordMatcher.word(atUTF16Offset: col, in: newExpanded)
         }
     }
@@ -763,11 +1856,7 @@ final class CodeRowCellView: NSView {
 
     private func expandedOffset(for originalOffset: Int, original: String, hasTabs: Bool) -> Int {
         guard hasTabs else { return originalOffset }
-        let units = Array(original.utf16)
-        let clamped = max(0, min(originalOffset, units.count))
-        var extra = 0
-        for i in 0..<clamped where units[i] == 9 { extra += 3 }
-        return clamped + extra
+        return TabExpansion.expandedOffset(forOriginalOffset: originalOffset, in: original)
     }
 
     private func buildCTLine(expanded: String, original: String, hasTabs: Bool, tokens: [SyntaxToken]) -> CTLine {
@@ -869,7 +1958,10 @@ final class CodeRowCellView: NSView {
             hasTabs: oldHasTabs,
             intraline: row.oldHighlights,
             intralineColor: UDiffTheme.deletedIntralineBg,
+            selectionSlice: oldSelectionSlice,
             hoverMatches: oldHoverMatches,
+            findMatches: oldFindMatches,
+            activeFindMatch: activeOldFindMatch,
             ctLine: {
                 if let cached = self.cachedOldCTLine { return cached }
                 let built = self.buildCTLine(expanded: self.oldExpanded, original: row.oldText ?? "", hasTabs: self.oldHasTabs, tokens: self.oldTokens)
@@ -891,7 +1983,10 @@ final class CodeRowCellView: NSView {
             hasTabs: newHasTabs,
             intraline: row.newHighlights,
             intralineColor: UDiffTheme.addedIntralineBg,
+            selectionSlice: newSelectionSlice,
             hoverMatches: newHoverMatches,
+            findMatches: newFindMatches,
+            activeFindMatch: activeNewFindMatch,
             ctLine: {
                 if let cached = self.cachedNewCTLine { return cached }
                 let built = self.buildCTLine(expanded: self.newExpanded, original: row.newText ?? "", hasTabs: self.newHasTabs, tokens: self.newTokens)
@@ -909,6 +2004,13 @@ final class CodeRowCellView: NSView {
         ScrollProfiler.shared.recordDraw((CFAbsoluteTimeGetCurrent() - t0) * 1000)
     }
 
+    private func xOffset(forColumn col: Int, ctLine: CTLine?, metrics: FontMetricsCache.Metrics) -> CGFloat {
+        if let ctLine {
+            return CTLineGetOffsetForStringIndex(ctLine, col, nil)
+        }
+        return CGFloat(col) * metrics.advance
+    }
+
     private func drawPane(
         ctx: CGContext,
         originX: CGFloat,
@@ -920,11 +2022,14 @@ final class CodeRowCellView: NSView {
         hasTabs: Bool,
         intraline: [CharacterRange],
         intralineColor: NSColor,
+        selectionSlice: DiffRowSelectionSlice?,
         hoverMatches: [CharacterRange],
+        findMatches: [CharacterRange],
+        activeFindMatch: CharacterRange?,
         ctLine: () -> CTLine,
         metrics: FontMetricsCache.Metrics
     ) {
-        // Line number + subtle '+' indicator in gutter
+        // Line number in gutter
         if let ln = lineNumber {
             let numStr = String(ln) as NSString
             let numAttrs = metrics.gutterAttrs
@@ -934,7 +2039,9 @@ final class CodeRowCellView: NSView {
             numStr.draw(at: NSPoint(x: numX, y: numY), withAttributes: numAttrs)
         }
 
-        guard let originalText, !expandedText.isEmpty else { return }
+        guard let originalText else { return }
+        let hasText = !expandedText.isEmpty
+        guard hasText || selectionSlice != nil else { return }
 
         let codeOriginX = originX + gutterWidth + textLeftPadding
         let codeClipRect = CGRect(x: originX + gutterWidth, y: 0, width: max(0, paneWidth - gutterWidth), height: height)
@@ -942,41 +2049,85 @@ final class CodeRowCellView: NSView {
         ctx.saveGState()
         ctx.clip(to: codeClipRect)
 
-        // Intra-line highlights
-        if !intraline.isEmpty {
+        let line: CTLine? = hasText ? ctLine() : nil
+
+        // 1. Intra-line highlights
+        if hasText, !intraline.isEmpty {
             ctx.setFillColor(intralineColor.cgColor)
             for range in intraline {
                 let s = expandedOffset(for: range.location, original: originalText, hasTabs: hasTabs)
                 let e = expandedOffset(for: range.end, original: originalText, hasTabs: hasTabs)
-                let x = codeOriginX + CGFloat(s) * metrics.advance
-                let rw = CGFloat(max(0, e - s)) * metrics.advance
+                let x1 = codeOriginX + xOffset(forColumn: s, ctLine: line, metrics: metrics)
+                let x2 = codeOriginX + xOffset(forColumn: e, ctLine: line, metrics: metrics)
+                let rw = max(0, x2 - x1)
                 if rw > 0 {
-                    let rect = CGRect(x: x, y: 1, width: rw, height: max(1, height - 2))
+                    let rect = CGRect(x: x1, y: 1, width: rw, height: max(1, height - 2))
                     ctx.addPath(CGPath(roundedRect: rect, cornerWidth: 2, cornerHeight: 2, transform: nil))
                     ctx.fillPath()
                 }
             }
         }
 
-        // Hovered word pills
-        if !hoverMatches.isEmpty {
+        // 2. Text selection highlight
+        if let slice = selectionSlice {
+            let x1 = codeOriginX + xOffset(forColumn: slice.range.location, ctLine: line, metrics: metrics)
+            let x2: CGFloat
+            if slice.extendsToLineEnd {
+                x2 = max(
+                    codeOriginX + xOffset(forColumn: slice.range.end, ctLine: line, metrics: metrics) + metrics.advance,
+                    originX + paneWidth
+                )
+            } else {
+                x2 = codeOriginX + xOffset(forColumn: slice.range.end, ctLine: line, metrics: metrics)
+            }
+            let rw = max(0, x2 - x1)
+            if rw > 0 {
+                let selColor = isSelectionEmphasized
+                    ? UDiffTheme.textSelectionBg
+                    : UDiffTheme.unemphasizedTextSelectionBg
+                ctx.setFillColor(selColor.cgColor)
+                ctx.fill(CGRect(x: x1, y: 0, width: rw, height: height))
+            }
+        }
+
+        // 3. Hovered word pills
+        if hasText, !hoverMatches.isEmpty {
             ctx.setFillColor(UDiffTheme.hoveredWordBg.cgColor)
             ctx.setStrokeColor(UDiffTheme.hoveredWordBorder.cgColor)
             ctx.setLineWidth(0.75)
             for match in hoverMatches {
-                let x = codeOriginX + CGFloat(match.location) * metrics.advance
-                let rw = CGFloat(match.length) * metrics.advance
-                let rect = CGRect(x: x - 1, y: 1, width: rw + 2, height: max(1, height - 2))
+                let x1 = codeOriginX + xOffset(forColumn: match.location, ctLine: line, metrics: metrics)
+                let x2 = codeOriginX + xOffset(forColumn: match.end, ctLine: line, metrics: metrics)
+                let rw = max(0, x2 - x1)
+                let rect = CGRect(x: x1 - 1, y: 1, width: rw + 2, height: max(1, height - 2))
                 ctx.addPath(CGPath(roundedRect: rect, cornerWidth: 3, cornerHeight: 3, transform: nil))
                 ctx.drawPath(using: .fillStroke)
             }
         }
 
-        // CoreText line
-        let line = ctLine()
-        ctx.textMatrix = CGAffineTransform(scaleX: 1.0, y: -1.0)
-        ctx.textPosition = CGPoint(x: codeOriginX, y: metrics.baselineOffset)
-        CTLineDraw(line, ctx)
+        // 4. Find match highlights (regular matches + emphasized active match)
+        if hasText, !findMatches.isEmpty {
+            for match in findMatches {
+                let isActive = (match == activeFindMatch)
+                let x1 = codeOriginX + xOffset(forColumn: match.location, ctLine: line, metrics: metrics)
+                let x2 = codeOriginX + xOffset(forColumn: match.end, ctLine: line, metrics: metrics)
+                let rw = max(0, x2 - x1)
+                guard rw > 0 else { continue }
+                let rect = CGRect(x: x1 - 0.5, y: 1, width: rw + 1, height: max(1, height - 2))
+                ctx.setFillColor((isActive ? UDiffTheme.activeFindMatchBg : UDiffTheme.findMatchBg).cgColor)
+                ctx.setStrokeColor((isActive ? UDiffTheme.activeFindMatchBorder : UDiffTheme.findMatchBorder).cgColor)
+                ctx.setLineWidth(isActive ? 1.25 : 0.75)
+                ctx.addPath(CGPath(roundedRect: rect, cornerWidth: 2.5, cornerHeight: 2.5, transform: nil))
+                ctx.drawPath(using: .fillStroke)
+            }
+        }
+
+        // 5. CoreText line
+        if let line {
+            ctx.textMatrix = CGAffineTransform(scaleX: 1.0, y: -1.0)
+            ctx.textPosition = CGPoint(x: codeOriginX, y: metrics.baselineOffset)
+            CTLineDraw(line, ctx)
+        }
 
         ctx.restoreGState()
     }

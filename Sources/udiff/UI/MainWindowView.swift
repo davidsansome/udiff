@@ -217,8 +217,21 @@ struct MainWindowView: View {
                     highlightRevision: session.highlightRevision,
                     expansionRevision: session.expansionRevision,
                     commentRevision: session.commentRevision,
+                    findController: state.findController,
+                    isFindPresented: state.findController.isPresented,
+                    findQuery: state.findController.query,
+                    findCaseSensitive: state.findController.caseSensitive,
                     scrollToFileID: $scrollToFileID
                 )
+                .overlay(alignment: .topTrailing) {
+                    if state.findController.isPresented {
+                        FindBarView(controller: state.findController)
+                            .padding(.top, 10)
+                            .padding(.trailing, 18)
+                            .transition(.opacity.combined(with: .move(edge: .top)))
+                    }
+                }
+                .animation(.easeOut(duration: 0.15), value: state.findController.isPresented)
             } else {
                 ContentUnavailableView(
                     "Empty Diff",

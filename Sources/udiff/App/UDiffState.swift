@@ -925,6 +925,7 @@ final class UDiffAppState {
     var isLoading: Bool = false
     var errorMessage: String?
     var showOpenSheet: Bool = false
+    let findController = DiffFindController()
     /// Invoked when the last open session is submitted; closing the main window terminates the app.
     @ObservationIgnored var onRequestWindowClose: (() -> Void)?
     @ObservationIgnored private var loadingSpinnerWorkItem: DispatchWorkItem?

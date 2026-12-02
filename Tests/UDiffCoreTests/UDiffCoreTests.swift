@@ -1361,4 +1361,145 @@ final class UDiffCoreTests: XCTestCase {
         XCTAssertTrue(makeContext(commitCount: 5).shouldExpandCommitsPaneOnLoad)
         XCTAssertTrue(makeContext(commitCount: 12).shouldExpandCommitsPaneOnLoad)
     }
+
+    // MARK: - Text Selection & Tab Expansion
+
+    func testTabExpansionAndOffsetRoundTrip() {
+        let line = "\tlet\tx = 1"
+        let expanded = TabExpansion.expand(line)
+        XCTAssertEqual(expanded, "    let    x = 1")
+
+        // '\t' at orig 0 -> exp 0..4, "let" at orig 1..4 -> exp 4..7, '\t' at orig 4 -> exp 7..11
+        XCTAssertEqual(TabExpansion.expandedOffset(forOriginalOffset: 0, in: line), 0)
+        XCTAssertEqual(TabExpansion.expandedOffset(forOriginalOffset: 1, in: line), 4)
+        XCTAssertEqual(TabExpansion.expandedOffset(forOriginalOffset: 4, in: line), 7)
+        XCTAssertEqual(TabExpansion.expandedOffset(forOriginalOffset: 5, in: line), 11)
+
+        // Slicing preserves original literal tabs
+        XCTAssertEqual(
+            TabExpansion.sliceOriginal(line, expandedRange: CharacterRange(location: 4, length: 8)),
+            "let\tx"
+        )
+        XCTAssertEqual(
+            TabExpansion.sliceOriginal(line, expandedRange: CharacterRange(location: 0, length: 7)),
+            "\tlet"
+        )
+        // Starting inside an expanded tab snaps cleanly to include the tab
+        XCTAssertEqual(
+            TabExpansion.sliceOriginal(line, expandedRange: CharacterRange(location: 2, length: 5)),
+            "\tlet"
+        )
+    }
+
+    func testDiffTextSelectionSingleLineReversedAndMultiline() {
+        let rows: [(rowIndex: Int, fileID: String, oldText: String?, newText: String?)] = [
+            (1, "f1", "let alpha = 1", "let alpha = 1"),
+            (2, "f1", "let removed = 2", nil), // empty placeholder on .new side
+            (3, "f1", "", ""),                 // real empty line on both sides
+            (4, "f1", "\treturn alpha", "\treturn alpha + 1"),
+            (5, "f2", "other file", "other file")
+        ]
+
+        // Single-line reversed drag (head < anchor)
+        let singleReversed = DiffTextSelection(
+            fileID: "f1",
+            side: .new,
+            anchor: DiffTextPosition(rowIndex: 1, column: 9),
+            head: DiffTextPosition(rowIndex: 1, column: 4)
+        )
+        XCTAssertTrue(singleReversed.isSingleLine)
+        XCTAssertEqual(singleReversed.extractText(from: rows), "alpha")
+        XCTAssertEqual(
+            singleReversed.slice(forRow: 1, fileID: "f1", side: .new, expandedUTF16Length: 13),
+            DiffRowSelectionSlice(range: CharacterRange(location: 4, length: 5), extendsToLineEnd: false)
+        )
+        // Wrong side returns nil
+        XCTAssertNil(singleReversed.slice(forRow: 1, fileID: "f1", side: .old, expandedUTF16Length: 13))
+
+        // Multiline selection across a nil placeholder row (row 2) and a real empty line (row 3)
+        let multiline = DiffTextSelection(
+            fileID: "f1",
+            side: .new,
+            anchor: DiffTextPosition(rowIndex: 1, column: 4),
+            head: DiffTextPosition(rowIndex: 4, column: 10) // "    return" -> "\treturn"
+        )
+        XCTAssertFalse(multiline.isSingleLine)
+        // Row 2 has newText == nil so it is skipped; row 3 has "" so its newline is preserved
+        XCTAssertEqual(multiline.extractText(from: rows), "alpha = 1\n\n\treturn")
+
+        // Verify per-row slices
+        XCTAssertEqual(
+            multiline.slice(forRow: 1, fileID: "f1", side: .new, expandedUTF16Length: 13),
+            DiffRowSelectionSlice(range: CharacterRange(location: 4, length: 9), extendsToLineEnd: true)
+        )
+        XCTAssertEqual(
+            multiline.slice(forRow: 3, fileID: "f1", side: .new, expandedUTF16Length: 0),
+            DiffRowSelectionSlice(range: CharacterRange(location: 0, length: 0), extendsToLineEnd: true)
+        )
+        XCTAssertEqual(
+            multiline.slice(forRow: 4, fileID: "f1", side: .new, expandedUTF16Length: 19),
+            DiffRowSelectionSlice(range: CharacterRange(location: 0, length: 10), extendsToLineEnd: false)
+        )
+        // File scoping: row from f2 is excluded
+        XCTAssertNil(multiline.slice(forRow: 5, fileID: "f2", side: .new, expandedUTF16Length: 10))
+    }
+
+    func testDiffTextSelectionWordRange() {
+        let line = "func hello_world(x: Int)   // café 😀"
+        XCTAssertEqual(DiffTextSelection.wordRange(atUTF16Offset: 7, in: line), CharacterRange(location: 5, length: 11))
+        XCTAssertEqual(DiffTextSelection.wordRange(atUTF16Offset: 16, in: line), CharacterRange(location: 16, length: 1)) // '('
+        XCTAssertEqual(DiffTextSelection.wordRange(atUTF16Offset: 25, in: line), CharacterRange(location: 24, length: 3)) // '   '
+        // Unicode accented word ("café" at UTF-16 offset 30..34)
+        XCTAssertEqual(DiffTextSelection.wordRange(atUTF16Offset: 31, in: line), CharacterRange(location: 30, length: 4))
+        // Non-BMP emoji ("😀" is a 2-unit UTF-16 surrogate pair at 35..37) — never split
+        XCTAssertEqual(DiffTextSelection.wordRange(atUTF16Offset: 35, in: line), CharacterRange(location: 35, length: 2))
+        XCTAssertEqual(DiffTextSelection.wordRange(atUTF16Offset: 36, in: line), CharacterRange(location: 35, length: 2))
+        XCTAssertNil(DiffTextSelection.wordRange(atUTF16Offset: 0, in: ""))
+    }
+
+    // MARK: - Find in Diff
+
+    func testDiffFindEngineSearchNavigationAndUnchangedDeduplication() {
+        let rows: [DiffFindEngine.SearchableRow] = [
+            .init(rowIndex: 1, kind: .unchanged, oldText: "let Foo = foo()", newText: "let Foo = foo()"),
+            .init(rowIndex: 2, kind: .modified, oldText: "oldFoo()", newText: "newFoo()"),
+            .init(rowIndex: 3, kind: .deleted, oldText: "\tfooBar", newText: nil),
+            .init(rowIndex: 4, kind: .added, oldText: nil, newText: "FOO")
+        ]
+
+        // Case-insensitive search
+        let ci = DiffFindEngine.search(query: "foo", caseSensitive: false, in: rows)
+        // Row 1 (unchanged): 2 matches on .new (not double-counted), both panes visually highlighted
+        // Row 2 (modified): 1 on .old, 1 on .new
+        // Row 3 (deleted): 1 on .old (tab expanded: col 4..7)
+        // Row 4 (added): 1 on .new
+        XCTAssertEqual(ci.matches.count, 6)
+        XCTAssertEqual(ci.oldMatchesByRow[1], [CharacterRange(location: 4, length: 3), CharacterRange(location: 10, length: 3)])
+        XCTAssertEqual(ci.newMatchesByRow[1], [CharacterRange(location: 4, length: 3), CharacterRange(location: 10, length: 3)])
+        XCTAssertEqual(ci.oldMatchesByRow[3], [CharacterRange(location: 4, length: 3)])
+        XCTAssertNil(ci.newMatchesByRow[3])
+
+        // On unchanged row 1, active match highlights both old and new panes
+        XCTAssertEqual(ci.activeRange(forRow: 1, side: .new, rowKind: .unchanged, activeMatchIndex: 0), CharacterRange(location: 4, length: 3))
+        XCTAssertEqual(ci.activeRange(forRow: 1, side: .old, rowKind: .unchanged, activeMatchIndex: 0), CharacterRange(location: 4, length: 3))
+
+        // On modified row 2, active match index 2 is on .old only
+        XCTAssertEqual(ci.activeRange(forRow: 2, side: .old, rowKind: .modified, activeMatchIndex: 2), CharacterRange(location: 3, length: 3))
+        XCTAssertNil(ci.activeRange(forRow: 2, side: .new, rowKind: .modified, activeMatchIndex: 2))
+
+        // Navigation helpers & wrap-around
+        XCTAssertEqual(ci.firstMatchIndex(atOrAfterRow: 3), 4)
+        XCTAssertEqual(ci.firstMatchIndex(atOrAfterRow: 99), 0)
+        XCTAssertEqual(ci.nextMatchIndex(after: 5), 0)
+        XCTAssertEqual(ci.previousMatchIndex(before: 0), 5)
+
+        // Case-sensitive search
+        let cs = DiffFindEngine.search(query: "Foo", caseSensitive: true, in: rows)
+        // Row 1 ("Foo"), Row 2 old ("oldFoo"), Row 2 new ("newFoo") -> 3 matches
+        XCTAssertEqual(cs.matches.count, 3)
+
+        // Empty query
+        let empty = DiffFindEngine.search(query: "", caseSensitive: false, in: rows)
+        XCTAssertTrue(empty.matches.isEmpty)
+    }
 }

@@ -47,6 +47,33 @@ enum UDiffTheme {
             : NSColor(red: 0.82, green: 0.60, blue: 0.05, alpha: 0.75)
     }
 
+    static let findMatchBg = NSColor(name: nil) { appearance in
+        appearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
+            ? NSColor(red: 0.95, green: 0.78, blue: 0.18, alpha: 0.32)
+            : NSColor(red: 1.00, green: 0.88, blue: 0.28, alpha: 0.55)
+    }
+
+    static let findMatchBorder = NSColor(name: nil) { appearance in
+        appearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
+            ? NSColor(red: 0.98, green: 0.82, blue: 0.26, alpha: 0.65)
+            : NSColor(red: 0.85, green: 0.64, blue: 0.05, alpha: 0.65)
+    }
+
+    static let activeFindMatchBg = NSColor(name: nil) { appearance in
+        appearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
+            ? NSColor(red: 0.98, green: 0.52, blue: 0.14, alpha: 0.62)
+            : NSColor(red: 1.00, green: 0.62, blue: 0.14, alpha: 0.72)
+    }
+
+    static let activeFindMatchBorder = NSColor(name: nil) { appearance in
+        appearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
+            ? NSColor(red: 1.00, green: 0.68, blue: 0.25, alpha: 0.95)
+            : NSColor(red: 0.88, green: 0.42, blue: 0.00, alpha: 0.95)
+    }
+
+    static let textSelectionBg = NSColor.selectedTextBackgroundColor
+    static let unemphasizedTextSelectionBg = NSColor.unemphasizedSelectedTextBackgroundColor
+
     static let canvasBg = NSColor(name: nil) { appearance in
         appearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
             ? NSColor(white: 0.11, alpha: 1.0)
