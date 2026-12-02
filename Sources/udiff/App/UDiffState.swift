@@ -40,10 +40,14 @@ final class DiffSession: Identifiable {
     @ObservationIgnored private var commitCache: [String: CachedCommitState] = [:]
     @ObservationIgnored private var commitCacheOrder: [String] = []
     @ObservationIgnored private var commitCacheTotalLines: Int = 0
+    @ObservationIgnored private var previousActiveCommitSHA: String?
     @ObservationIgnored var commitSelectionGeneration: Int = 0
     @ObservationIgnored private let activeDocRevisionCounter = LockedInt(0)
+    @ObservationIgnored private let preloadGeneration = LockedInt(0)
+    @ObservationIgnored private let preloadQueue = DispatchQueue(label: "udiff.commit.preload", qos: .utility)
+    private static let preloadRadius = 3
     private static let maxCachedCommits = 15
-    private static let maxCachedLinesPerCommit = 50_000
+    private nonisolated static let maxCachedLinesPerCommit = 50_000
     private static let maxTotalCachedLines = 150_000
     private var completionHandler: (@Sendable (IPCResponse) -> Void)?
     private var hasSubmitted = false
@@ -70,32 +74,210 @@ final class DiffSession: Identifiable {
         self.completionHandler = completionHandler
     }
 
-    func cacheCurrentCommitIfApplicable() {
-        guard let activeSHA = document.branchContext?.activeCommitSHA, !activeSHA.isEmpty else { return }
-        let lineCount = document.files.reduce(0) { sum, f in
+    private nonisolated static func totalLineCount(of doc: DiffDocument) -> Int {
+        doc.files.reduce(0) { sum, f in
             sum + (f.oldLines?.count ?? 0) + (f.newLines?.count ?? 0) + f.rows.count
         }
+    }
+
+    private func storeInCommitCache(
+        sha: String,
+        document: DiffDocument,
+        highlightCache: [String: FileHighlightCache],
+        fullHighlightedFileIDs: Set<String>,
+        protectedSHAs: Set<String> = [],
+        insertAtLRUFront: Bool = false
+    ) {
+        let lineCount = Self.totalLineCount(of: document)
         guard lineCount <= Self.maxCachedLinesPerCommit else { return }
 
-        if let existing = commitCache[activeSHA] {
+        // If inserting a preload would force evicting a protected (closer or previous) commit,
+        // skip storing this farther preload instead of displacing higher-priority entries.
+        let existingLines = commitCache[sha]?.lineCount ?? 0
+        let evictableSHAs = commitCacheOrder.filter { $0 != sha && !protectedSHAs.contains($0) }
+        let projectedCount = commitCacheOrder.count + (commitCache[sha] == nil ? 1 : 0)
+        let projectedLines = commitCacheTotalLines - existingLines + lineCount
+
+        if insertAtLRUFront {
+            let maxEvictableLines = evictableSHAs.reduce(0) { $0 + (commitCache[$1]?.lineCount ?? 0) }
+            let neededCountEvictions = max(0, projectedCount - Self.maxCachedCommits)
+            let neededLineReduction = max(0, projectedLines - Self.maxTotalCachedLines)
+            if neededCountEvictions > evictableSHAs.count || neededLineReduction > maxEvictableLines {
+                return
+            }
+        }
+
+        if let existing = commitCache[sha] {
             commitCacheTotalLines -= existing.lineCount
         }
-        commitCache[activeSHA] = CachedCommitState(
+        commitCache[sha] = CachedCommitState(
             document: document,
             highlightCache: highlightCache,
             fullHighlightedFileIDs: fullHighlightedFileIDs,
             lineCount: lineCount
         )
         commitCacheTotalLines += lineCount
-        commitCacheOrder.removeAll { $0 == activeSHA }
-        commitCacheOrder.append(activeSHA)
+        commitCacheOrder.removeAll { $0 == sha }
+        if insertAtLRUFront {
+            // Place preloads ahead of MRU entries so user-visited and closer commits outrank them
+            commitCacheOrder.insert(sha, at: 0)
+        } else {
+            commitCacheOrder.append(sha)
+        }
         while commitCacheOrder.count > Self.maxCachedCommits || commitCacheTotalLines > Self.maxTotalCachedLines {
             guard !commitCacheOrder.isEmpty else { break }
-            let evicted = commitCacheOrder.removeFirst()
-            if let removed = commitCache.removeValue(forKey: evicted) {
-                commitCacheTotalLines -= removed.lineCount
+            // Evict the oldest non-protected entry first; fall back to oldest entry only for non-preload writes
+            if let victimIdx = commitCacheOrder.firstIndex(where: { $0 != sha && !protectedSHAs.contains($0) }) {
+                let evicted = commitCacheOrder.remove(at: victimIdx)
+                if let removed = commitCache.removeValue(forKey: evicted) {
+                    commitCacheTotalLines -= removed.lineCount
+                }
+            } else if !insertAtLRUFront, let victimIdx = commitCacheOrder.firstIndex(where: { $0 != sha }) {
+                let evicted = commitCacheOrder.remove(at: victimIdx)
+                if let removed = commitCache.removeValue(forKey: evicted) {
+                    commitCacheTotalLines -= removed.lineCount
+                }
+            } else {
+                break
             }
         }
+    }
+
+    func cacheCurrentCommitIfApplicable() {
+        guard let activeSHA = document.branchContext?.activeCommitSHA, !activeSHA.isEmpty else { return }
+        previousActiveCommitSHA = activeSHA
+        storeInCommitCache(
+            sha: activeSHA,
+            document: document,
+            highlightCache: highlightCache,
+            fullHighlightedFileIDs: fullHighlightedFileIDs
+        )
+    }
+
+    func cancelPreloads() {
+        _ = preloadGeneration.incrementAndGet()
+    }
+
+    /// Quietly preloads up to 3 commits on either side of the active commit (interleaved by distance:
+    /// ±1, ±2, ±3) along with their visible-range syntax highlights so clicking adjacent commits in a
+    /// branch or PR opens them instantly.
+    func preloadAdjacentCommits(contextLines: Int = 6) {
+        let gen = preloadGeneration.incrementAndGet()
+        guard let branch = document.branchContext, branch.commits.count > 1 else { return }
+
+        let effectiveContext = contextLinesOverride ?? contextLines
+        let allNeighbors = branch.adjacentCommitSHAs(radius: Self.preloadRadius)
+        guard !allNeighbors.isEmpty else { return }
+
+        // Refresh already-cached neighbors in reverse distance order so nearer neighbors stay most recent
+        for sha in allNeighbors.reversed() where commitCache[sha] != nil {
+            commitCacheOrder.removeAll { $0 == sha }
+            commitCacheOrder.append(sha)
+        }
+
+        let targets = allNeighbors.filter { commitCache[$0] == nil }
+        guard !targets.isEmpty else { return }
+
+        let genCounter = preloadGeneration
+        let allNeighborsSnapshot = allNeighbors
+        preloadQueue.asyncAfter(deadline: .now() + 0.12) { [weak self] in
+            for sha in targets {
+                guard genCounter.get() == gen else { return }
+                guard let loaded = try? Self.loadCommitDocument(branch: branch, commitSHA: sha) else {
+                    continue
+                }
+                guard genCounter.get() == gen else { return }
+                guard Self.totalLineCount(of: loaded) <= Self.maxCachedLinesPerCommit else {
+                    continue
+                }
+                let codeFiles = loaded.files.filter { $0.language != .plainText }
+                let hlMap: [String: FileHighlightCache]
+                let fullIDs: Set<String>
+                if !codeFiles.isEmpty {
+                    let batch = Self.computeVisibleBatch(files: codeFiles, contextLines: effectiveContext)
+                    hlMap = batch.map
+                    fullIDs = batch.fullIDs
+                } else {
+                    hlMap = [:]
+                    fullIDs = []
+                }
+                guard genCounter.get() == gen else { return }
+
+                // Protect all strictly closer neighbors so farther preloads never evict nearer ones
+                let shaRank = allNeighborsSnapshot.firstIndex(of: sha) ?? allNeighborsSnapshot.count
+                let closerNeighbors = Set(allNeighborsSnapshot.prefix(shaRank))
+
+                Task { @MainActor [weak self] in
+                    guard let self, self.preloadGeneration.get() == gen else { return }
+                    guard self.document.branchContext?.activeCommitSHA != sha,
+                          self.commitCache[sha] == nil else { return }
+                    var protected = closerNeighbors
+                    if let prev = self.previousActiveCommitSHA {
+                        protected.insert(prev)
+                    }
+                    self.storeInCommitCache(
+                        sha: sha,
+                        document: loaded,
+                        highlightCache: hlMap,
+                        fullHighlightedFileIDs: fullIDs,
+                        protectedSHAs: protected,
+                        insertAtLRUFront: true
+                    )
+                }
+            }
+        }
+    }
+
+    nonisolated static func loadCommitDocument(
+        branch: BranchCommitContext,
+        commitSHA: String
+    ) throws -> DiffDocument {
+        let alreadyInBranch = branch.commits.contains(where: { $0.id == commitSHA })
+        var loaded: DiffDocument
+        switch branch.repoLocation {
+        case .local(let repoRoot):
+            loaded = try DiffLoader.load(
+                source: .gitLocal(repoPath: repoRoot, revSpec: commitSHA),
+                customTitle: nil,
+                includeBranchContext: !alreadyInBranch
+            )
+        case .remote(let url):
+            loaded = try DiffLoader.load(
+                source: .gitRemote(url: url, revSpec: commitSHA),
+                customTitle: nil,
+                includeBranchContext: !alreadyInBranch,
+                skipRemoteFetchIfPresent: true
+            )
+        case .githubPR(let remoteURL, let host, let owner, let repo, let number, let prTitle):
+            loaded = try GitHubPRLoader.loadCommit(
+                remoteURL: remoteURL,
+                host: host,
+                owner: owner,
+                repo: repo,
+                number: number,
+                prTitle: prTitle,
+                commitSHA: commitSHA
+            )
+        }
+        // Preserve the full linear branch list if the newly loaded commit is already in it
+        if alreadyInBranch {
+            let preserved = BranchCommitContext(
+                repoLocation: branch.repoLocation,
+                branchName: branch.branchName,
+                activeCommitSHA: commitSHA,
+                commits: branch.commits,
+                webContext: branch.webContext
+            )
+            loaded = DiffDocument(
+                title: loaded.title,
+                subtitle: loaded.subtitle,
+                sourceDescription: loaded.sourceDescription,
+                files: loaded.files,
+                branchContext: preserved,
+                commitInfo: loaded.commitInfo
+            )
+        }
+        return loaded
     }
 
     func restoreCachedCommit(sha: String, contextLines: Int) -> Bool {
@@ -110,6 +292,8 @@ final class DiffSession: Identifiable {
         self.displayItemsCache = [:]
         self.activeCommentTarget = nil
         self.commentDraftText = ""
+        self.editingCommentID = nil
+        self.editingCommentDraftText = ""
         self.highlightCache = cached.highlightCache
         self.fullHighlightedFileIDs = cached.fullHighlightedFileIDs
         self.inFlightHighlightIDs = []
@@ -121,6 +305,7 @@ final class DiffSession: Identifiable {
         // Finish any unhighlighted or partially highlighted files
         prehighlightAllFiles(contextLines: contextLines)
         ensureAllFilesFullHighlighted(qos: .utility)
+        preloadAdjacentCommits(contextLines: contextLines)
         return true
     }
 
@@ -142,6 +327,7 @@ final class DiffSession: Identifiable {
         self.activeDocRevisionCounter.set(self.documentRevision)
         HoverWordBroadcaster.shared.setHoveredWord(nil)
         prehighlightAllFiles(contextLines: contextLines)
+        preloadAdjacentCommits(contextLines: contextLines)
     }
 
     var selectedFile: FileDiff? {
@@ -812,7 +998,9 @@ final class UDiffAppState {
                 )
                 appState.sessions.append(session)
                 appState.activeSessionID = session.id
-                session.prehighlightAllFiles(contextLines: clampedOverride ?? appState.contextLines)
+                let effectiveContext = clampedOverride ?? appState.contextLines
+                session.prehighlightAllFiles(contextLines: effectiveContext)
+                session.preloadAdjacentCommits(contextLines: effectiveContext)
                 onActivate?()
                 if !waitForReview {
                     completion?(IPCResponse(ok: true))
@@ -878,56 +1066,12 @@ final class UDiffAppState {
         }
 
         let previousBranch = branch
+        session.cancelPreloads()
         beginLoading(isOpen: false)
 
         DispatchQueue.global(qos: .userInitiated).async {
             do {
-                let alreadyInBranch = previousBranch.commits.contains(where: { $0.id == commitSHA })
-                var loaded: DiffDocument
-                switch previousBranch.repoLocation {
-                case .local(let repoRoot):
-                    loaded = try DiffLoader.load(
-                        source: .gitLocal(repoPath: repoRoot, revSpec: commitSHA),
-                        customTitle: nil,
-                        includeBranchContext: !alreadyInBranch
-                    )
-                case .remote(let url):
-                    loaded = try DiffLoader.load(
-                        source: .gitRemote(url: url, revSpec: commitSHA),
-                        customTitle: nil,
-                        includeBranchContext: !alreadyInBranch,
-                        skipRemoteFetchIfPresent: true
-                    )
-                case .githubPR(let remoteURL, let host, let owner, let repo, let number, let prTitle):
-                    loaded = try GitHubPRLoader.loadCommit(
-                        remoteURL: remoteURL,
-                        host: host,
-                        owner: owner,
-                        repo: repo,
-                        number: number,
-                        prTitle: prTitle,
-                        commitSHA: commitSHA
-                    )
-                }
-                // Preserve the full linear branch list if the newly loaded commit is already in it
-                if alreadyInBranch {
-                    let preserved = BranchCommitContext(
-                        repoLocation: previousBranch.repoLocation,
-                        branchName: previousBranch.branchName,
-                        activeCommitSHA: commitSHA,
-                        commits: previousBranch.commits,
-                        webContext: previousBranch.webContext
-                    )
-                    loaded = DiffDocument(
-                        title: loaded.title,
-                        subtitle: loaded.subtitle,
-                        sourceDescription: loaded.sourceDescription,
-                        files: loaded.files,
-                        branchContext: preserved,
-                        commitInfo: loaded.commitInfo
-                    )
-                }
-                let finalDoc = loaded
+                let finalDoc = try DiffSession.loadCommitDocument(branch: previousBranch, commitSHA: commitSHA)
                 Task { @MainActor in
                     self.endLoading(isOpen: false)
                     guard session.commitSelectionGeneration == generation else { return }
@@ -944,6 +1088,7 @@ final class UDiffAppState {
     }
 
     func closeSession(_ session: DiffSession, status: String = "closed") {
+        session.cancelPreloads()
         session.finishReview(status: status)
         sessions.removeAll { $0.id == session.id }
         if activeSessionID == session.id {
@@ -955,6 +1100,7 @@ final class UDiffAppState {
         session.finishReview(status: "submitted")
         // Keep session open or close if it was an agent review? Closing cleanly signals completion!
         if session.isReviewRequested {
+            session.cancelPreloads()
             sessions.removeAll { $0.id == session.id }
             if activeSessionID == session.id {
                 activeSessionID = sessions.last?.id
@@ -967,6 +1113,7 @@ final class UDiffAppState {
 
     func finishAllWaitingSessions() {
         for session in sessions {
+            session.cancelPreloads()
             session.finishReview(status: "closed")
         }
     }
@@ -985,6 +1132,14 @@ private final class LockedInt: @unchecked Sendable {
         lock.lock()
         value = newValue
         lock.unlock()
+    }
+    @discardableResult
+    func incrementAndGet() -> Int {
+        lock.lock()
+        value += 1
+        let next = value
+        lock.unlock()
+        return next
     }
 }
 

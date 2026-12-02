@@ -434,6 +434,34 @@ public struct BranchCommitContext: Sendable {
         self.activeCommitSHA = activeCommitSHA
         self.commits = commits
     }
+
+    /// Returns up to `radius` commit SHAs on each side of `activeCommitSHA`,
+    /// interleaved by distance (`+1, -1, +2, -2, ...`) so immediate neighbors preload first.
+    public func adjacentCommitSHAs(radius: Int = 3) -> [String] {
+        guard radius > 0,
+              let activeIdx = commits.firstIndex(where: { $0.id == activeCommitSHA }) else {
+            return []
+        }
+        var result: [String] = []
+        result.reserveCapacity(radius * 2)
+        for offset in 1...radius {
+            let nextIdx = activeIdx + offset
+            if nextIdx < commits.count {
+                let sha = commits[nextIdx].id
+                if sha != activeCommitSHA {
+                    result.append(sha)
+                }
+            }
+            let prevIdx = activeIdx - offset
+            if prevIdx >= 0 {
+                let sha = commits[prevIdx].id
+                if sha != activeCommitSHA {
+                    result.append(sha)
+                }
+            }
+        }
+        return result
+    }
 }
 
 public struct DiffDocument: Sendable {

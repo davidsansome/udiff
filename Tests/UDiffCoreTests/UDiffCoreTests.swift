@@ -1281,4 +1281,57 @@ final class UDiffCoreTests: XCTestCase {
         XCTAssertEqual(h1.newCount, 3)
         XCTAssertEqual(h1.headerContext, "func contextHeader() {")
     }
+
+    func testAdjacentCommitSHAsInterleavedByDistance() {
+        let commits = (0..<10).map { i in
+            CommitInfo(id: "sha-\(i)", shortHash: "sha-\(i)", subject: "Commit \(i)")
+        }
+
+        // Middle commit: 3 on each side, interleaved +1, -1, +2, -2, +3, -3
+        let midCtx = BranchCommitContext(
+            repoLocation: .local(repoRoot: "/tmp/repo"),
+            branchName: "main",
+            activeCommitSHA: "sha-4",
+            commits: commits
+        )
+        XCTAssertEqual(
+            midCtx.adjacentCommitSHAs(radius: 3),
+            ["sha-5", "sha-3", "sha-6", "sha-2", "sha-7", "sha-1"]
+        )
+
+        // First commit: only forward neighbors
+        let startCtx = BranchCommitContext(
+            repoLocation: .local(repoRoot: "/tmp/repo"),
+            branchName: "main",
+            activeCommitSHA: "sha-0",
+            commits: commits
+        )
+        XCTAssertEqual(startCtx.adjacentCommitSHAs(radius: 3), ["sha-1", "sha-2", "sha-3"])
+
+        // Near end commit: clamped to bounds
+        let endCtx = BranchCommitContext(
+            repoLocation: .local(repoRoot: "/tmp/repo"),
+            branchName: "main",
+            activeCommitSHA: "sha-8",
+            commits: commits
+        )
+        XCTAssertEqual(endCtx.adjacentCommitSHAs(radius: 3), ["sha-9", "sha-7", "sha-6", "sha-5"])
+
+        // Edge cases: radius 0, missing active SHA, and single-commit list
+        XCTAssertEqual(midCtx.adjacentCommitSHAs(radius: 0), [])
+        let missingCtx = BranchCommitContext(
+            repoLocation: .local(repoRoot: "/tmp/repo"),
+            branchName: "main",
+            activeCommitSHA: "nonexistent",
+            commits: commits
+        )
+        XCTAssertEqual(missingCtx.adjacentCommitSHAs(radius: 3), [])
+        let singleCtx = BranchCommitContext(
+            repoLocation: .local(repoRoot: "/tmp/repo"),
+            branchName: "main",
+            activeCommitSHA: "sha-0",
+            commits: [commits[0]]
+        )
+        XCTAssertEqual(singleCtx.adjacentCommitSHAs(radius: 3), [])
+    }
 }
