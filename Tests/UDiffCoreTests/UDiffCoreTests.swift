@@ -722,6 +722,219 @@ final class UDiffCoreTests: XCTestCase {
         XCTAssertTrue(callReply?.contains("Looks good") == true)
     }
 
+    func testReviewStorePersistenceFilteringValidationAndPruning() throws {
+        let tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("udiff-reviews-test-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        let store = ReviewStore(directoryURL: tempDir, maxStoredReviews: 2)
+        let baseDate = Date(timeIntervalSince1970: 1_700_000_000)
+
+        let r1 = ReviewSessionResult(
+            id: "review-1",
+            title: "First Review",
+            source: "/tmp/repo-alpha (HEAD)",
+            status: "submitted",
+            comments: [
+                ReviewComment(filePath: "a.swift", side: .new, lineNumber: 1, codeSnippet: "let a = 1", body: "Comment 1")
+            ],
+            submittedAt: baseDate
+        )
+        let r2 = ReviewSessionResult(
+            id: "review-2",
+            title: "Second Review",
+            source: "/tmp/repo-beta (HEAD)",
+            status: "submitted",
+            comments: [],
+            submittedAt: baseDate.addingTimeInterval(60)
+        )
+        let r3 = ReviewSessionResult(
+            id: "review-3",
+            title: "Third Review",
+            source: "/tmp/repo-alpha (main..feature)",
+            status: "submitted",
+            comments: [
+                ReviewComment(filePath: "b.swift", side: .new, lineNumber: 9, codeSnippet: "let b = 2", body: "Comment 3")
+            ],
+            submittedAt: baseDate.addingTimeInterval(120)
+        )
+
+        try store.save(r1)
+        try store.save(r2)
+        XCTAssertEqual(store.load(id: "review-1")?.title, "First Review")
+        XCTAssertEqual(store.latest()?.id, "review-2")
+
+        // Saving r3 with maxStoredReviews == 2 should prune the oldest (r1)
+        try store.save(r3)
+        XCTAssertNil(store.load(id: "review-1"))
+        XCTAssertEqual(store.list(limit: 10).map(\.id), ["review-3", "review-2"])
+        XCTAssertEqual(store.latest(repoFilter: "/tmp/repo-beta")?.id, "review-2")
+        XCTAssertEqual(store.latest(repoFilter: "/tmp/repo-alpha")?.id, "review-3")
+
+        // Path traversal / invalid IDs must be rejected
+        XCTAssertFalse(ReviewStore.isValidReviewID("../evil"))
+        XCTAssertFalse(ReviewStore.isValidReviewID("foo/bar"))
+        XCTAssertNil(store.load(id: "../evil"))
+    }
+
+    func testMCPServerReviewStoreTools() throws {
+        let tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("udiff-mcp-store-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        let store = ReviewStore(directoryURL: tempDir)
+        let saved = ReviewSessionResult(
+            id: "rev_abc123",
+            title: "Auth Refactor",
+            source: "/Users/dev/project (HEAD)",
+            status: "submitted",
+            comments: [
+                ReviewComment(filePath: "Auth.swift", side: .new, lineNumber: 42, codeSnippet: "verify()", body: "Check nil token")
+            ]
+        )
+        try store.save(saved)
+
+        let server = MCPServer(reviewStore: store) { _ in IPCResponse(ok: true) }
+
+        let listReply = server.handleMessageLine(#"{"jsonrpc":"2.0","id":1,"method":"tools/list","params":{}}"#) ?? ""
+        XCTAssertTrue(listReply.contains("get_review"))
+        XCTAssertTrue(listReply.contains("get_latest_review"))
+        XCTAssertTrue(listReply.contains("taskSupport"))
+
+        let getReply = server.handleMessageLine(#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"get_review","arguments":{"id":"rev_abc123"}}}"#) ?? ""
+        XCTAssertTrue(getReply.contains("Check nil token"))
+        XCTAssertTrue(getReply.contains("rev_abc123"))
+
+        let latestReply = server.handleMessageLine(#"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"get_latest_review","arguments":{"repo":"/Users/dev/project"}}}"#) ?? ""
+        XCTAssertTrue(latestReply.contains("Auth Refactor"))
+
+        // Task-augmented execution is forbidden on get_review
+        let forbiddenTaskReply = server.handleMessageLine(#"{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"get_review","arguments":{"id":"rev_abc123"},"task":{}}}"#) ?? ""
+        XCTAssertTrue(forbiddenTaskReply.contains("-32601"))
+    }
+
+    func testMCPServerTasksLifecycleAndCancel() throws {
+        let gate = DispatchSemaphore(value: 0)
+        final class NotificationBox: @unchecked Sendable {
+            let lock = NSLock()
+            var lines: [String] = []
+            func append(_ line: String) {
+                lock.lock()
+                lines.append(line)
+                lock.unlock()
+            }
+            func snapshot() -> [String] {
+                lock.lock()
+                defer { lock.unlock() }
+                return lines
+            }
+        }
+        let notifications = NotificationBox()
+
+        let server = MCPServer(onNotification: { notifications.append($0) }) { req in
+            gate.wait()
+            let review = ReviewSessionResult(
+                id: req.id,
+                title: req.title ?? "Async Review",
+                source: "repo",
+                status: "submitted",
+                comments: [
+                    ReviewComment(filePath: "main.swift", side: .new, lineNumber: 10, codeSnippet: "run()", body: "Ship it")
+                ]
+            )
+            return IPCResponse(ok: true, review: review)
+        }
+
+        // Negotiate 2025-11-25 and verify tasks capability
+        let initReply = server.handleMessageLine(#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-11-25"}}"#) ?? ""
+        XCTAssertTrue(initReply.contains("\"protocolVersion\":\"2025-11-25\""))
+        XCTAssertTrue(initReply.contains("\"tasks\""))
+
+        // Create a task-augmented review_diff call
+        let createReply = try XCTUnwrap(
+            server.handleMessageLine(#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"review_diff","arguments":{"repo":"/tmp","title":"Async Review"},"task":{"ttl":60000}}}"#)
+        )
+        let createData = try XCTUnwrap(createReply.data(using: .utf8))
+        let createJSON = try XCTUnwrap(JSONSerialization.jsonObject(with: createData) as? [String: Any])
+        let createResult = try XCTUnwrap(createJSON["result"] as? [String: Any])
+        let taskObj = try XCTUnwrap(createResult["task"] as? [String: Any])
+        let taskID = try XCTUnwrap(taskObj["taskId"] as? String)
+        XCTAssertEqual(taskObj["status"] as? String, "working")
+
+        // tasks/get reports working
+        let getWorking = server.handleMessageLine("{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tasks/get\",\"params\":{\"taskId\":\"\(taskID)\"}}") ?? ""
+        XCTAssertTrue(getWorking.contains("\"status\":\"working\""))
+
+        // tasks/list includes the task
+        let listTasks = server.handleMessageLine(#"{"jsonrpc":"2.0","id":4,"method":"tasks/list","params":{}}"#) ?? ""
+        XCTAssertTrue(listTasks.contains(taskID))
+
+        // Unblock completion on a background thread while tasks/result waits
+        DispatchQueue.global().asyncAfter(deadline: .now() + 0.05) {
+            gate.signal()
+        }
+
+        let resultReply = server.handleMessageLine("{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"tasks/result\",\"params\":{\"taskId\":\"\(taskID)\"}}") ?? ""
+        XCTAssertTrue(resultReply.contains("Ship it"))
+        XCTAssertTrue(resultReply.contains("io.modelcontextprotocol/related-task"))
+
+        let getDone = server.handleMessageLine("{\"jsonrpc\":\"2.0\",\"id\":6,\"method\":\"tasks/get\",\"params\":{\"taskId\":\"\(taskID)\"}}") ?? ""
+        XCTAssertTrue(getDone.contains("\"status\":\"completed\""))
+        XCTAssertTrue(notifications.snapshot().contains { $0.contains("notifications/tasks/status") && $0.contains("\"status\":\"completed\"") })
+
+        // Test tasks/cancel on a second blocked task
+        let create2 = try XCTUnwrap(
+            server.handleMessageLine(#"{"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"review_diff","arguments":{"repo":"/tmp"},"task":{}}}"#)
+        )
+        let create2JSON = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(create2.utf8)) as? [String: Any])
+        let taskID2 = try XCTUnwrap(((create2JSON["result"] as? [String: Any])?["task"] as? [String: Any])?["taskId"] as? String)
+
+        let cancelReply = server.handleMessageLine("{\"jsonrpc\":\"2.0\",\"id\":8,\"method\":\"tasks/cancel\",\"params\":{\"taskId\":\"\(taskID2)\"}}") ?? ""
+        XCTAssertTrue(cancelReply.contains("\"status\":\"cancelled\""))
+        gate.signal() // release worker thread cleanly
+    }
+
+    func testMCPServerProgressKeepaliveDuringBlockingReview() throws {
+        final class NotificationBox: @unchecked Sendable {
+            let lock = NSLock()
+            var lines: [String] = []
+            func append(_ line: String) {
+                lock.lock()
+                lines.append(line)
+                lock.unlock()
+            }
+            func snapshot() -> [String] {
+                lock.lock()
+                defer { lock.unlock() }
+                return lines
+            }
+        }
+        let notifications = NotificationBox()
+        let firstProgressSeen = DispatchSemaphore(value: 0)
+
+        let server = MCPServer(
+            progressIntervalSeconds: 0.02,
+            onNotification: { line in
+                notifications.append(line)
+                if line.contains("notifications/progress") {
+                    firstProgressSeen.signal()
+                }
+            }
+        ) { req in
+            _ = firstProgressSeen.wait(timeout: .now() + 2.0)
+            return IPCResponse(
+                ok: true,
+                review: ReviewSessionResult(id: req.id, title: "Slow Review", source: "repo", status: "submitted", comments: [])
+            )
+        }
+
+        let reply = server.handleMessageLine(#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"review_diff","arguments":{"repo":"/tmp"},"_meta":{"progressToken":"tok-42"}}}"#) ?? ""
+        XCTAssertTrue(reply.contains("Slow Review"))
+
+        let progressNotes = notifications.snapshot().filter { $0.contains("notifications/progress") && $0.contains("tok-42") }
+        XCTAssertGreaterThanOrEqual(progressNotes.count, 1)
+    }
+
     // MARK: - Header-First File Sorting
 
     func testHeaderFileSortingRuleByBaseName() {

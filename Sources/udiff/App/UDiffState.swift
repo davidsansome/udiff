@@ -370,6 +370,7 @@ final class DiffSession: Identifiable {
 
     func buildReviewResult(status: String) -> ReviewSessionResult {
         ReviewSessionResult(
+            id: id,
             title: document.title,
             source: document.sourceDescription,
             status: status,
@@ -384,6 +385,15 @@ final class DiffSession: Identifiable {
         }
         hasSubmitted = true
         let result = buildReviewResult(status: status)
+        if status == "submitted" || isReviewRequested || !comments.isEmpty {
+            DispatchQueue.global(qos: .utility).async {
+                do {
+                    try ReviewStore.shared.save(result)
+                } catch {
+                    fputs("μdiff: warning: failed to persist review \(result.id): \(error.localizedDescription)\n", stderr)
+                }
+            }
+        }
         completionHandler?(IPCResponse(ok: true, review: result))
         completionHandler = nil
     }

@@ -46,7 +46,32 @@ git diff --staged | μdiff - --title "Staged"
 
 ## MCP Server Configuration
 
-Add μdiff as a stdio MCP server in Antigravity or Claude Code (keeping the `mcpServers` key ASCII as `"udiff"` for tool-name compatibility):
+Add μdiff as a stdio MCP server in Antigravity or Claude Code (keeping the `mcpServers` key ASCII as `"udiff"` for tool-name compatibility).
+
+### Antigravity (`~/.gemini/config/mcp_config.json`)
+
+Set `"timeoutSeconds": -1` and `"tools.review_diff.background": "always"` so reviews never hit Antigravity's default 3-minute MCP tool timeout and run as native background tasks that automatically wake the agent when you click **Submit Review**:
+
+```json
+{
+  "mcpServers": {
+    "udiff": {
+      "command": "/Users/<you>/.local/bin/udiff",
+      "args": ["--mcp"],
+      "timeoutSeconds": -1,
+      "tools": {
+        "review_diff": {
+          "background": "always"
+        }
+      }
+    }
+  }
+}
+```
+
+### Claude Code (`.mcp.json` / GUI)
+
+μdiff implements **MCP Tasks (`2025-11-25`)** (`tasks/get`, `tasks/result`, `tasks/list`, `tasks/cancel`) and periodic `notifications/progress` heartbeats, so Claude Code automatically backgrounds `review_diff` without timing out:
 
 ```json
 {
@@ -59,7 +84,10 @@ Add μdiff as a stdio MCP server in Antigravity or Claude Code (keeping the `mcp
 }
 ```
 
-Exposed MCP tools:
+### Exposed MCP Tools
+
 - `open_diff(repo, rev, pr, title, context_lines, wait_for_review)`
 - `open_patch(path, diff_text, title, context_lines, wait_for_review)`
-- `review_diff(repo, rev, pr, patch_path, title)`
+- `review_diff(repo, rev, pr, patch_path, title)` — opens the diff and waits for **Submit Review** (supports MCP Tasks and background execution).
+- `get_review(id)` — fetches a previously submitted review from persistent local storage (`~/Library/Application Support/udiff/reviews/`).
+- `get_latest_review(repo, limit)` — fetches the most recent submitted review (or lists recent reviews when `limit > 1`), useful if Antigravity or Claude Code restarts mid-review.
