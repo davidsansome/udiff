@@ -45,22 +45,31 @@ final class HoverWordBroadcaster {
                 self.setHoveredWord(nil)
                 return event
             }
-            guard let window = event.window,
-                  let contentView = window.contentView else {
+            guard let window = event.window else {
                 self.setHoveredWord(nil)
                 return event
             }
-            let loc = event.locationInWindow
-            if let hitRow = contentView.hitTest(loc) as? CodeRowCellView {
-                let word = hitRow.wordAtWindowPoint(loc)
-                self.setHoveredWord(word)
-            } else if let hit = contentView.hitTest(loc) as? CodeLineNSView {
-                let word = hit.wordAtWindowPoint(loc)
-                self.setHoveredWord(word)
-            } else if self.currentWord != nil {
-                self.setHoveredWord(nil)
-            }
+            self.updateHoveredWord(atWindowPoint: event.locationInWindow, in: window)
             return event
+        }
+    }
+
+    func refreshHoveredWord(in window: NSWindow?) {
+        guard let window else { return }
+        updateHoveredWord(atWindowPoint: window.mouseLocationOutsideOfEventStream, in: window)
+    }
+
+    private func updateHoveredWord(atWindowPoint loc: NSPoint, in window: NSWindow) {
+        guard let contentView = window.contentView else {
+            setHoveredWord(nil)
+            return
+        }
+        if let hitRow = contentView.hitTest(loc) as? CodeRowCellView {
+            setHoveredWord(hitRow.wordAtWindowPoint(loc))
+        } else if let hit = contentView.hitTest(loc) as? CodeLineNSView {
+            setHoveredWord(hit.wordAtWindowPoint(loc))
+        } else if currentWord != nil {
+            setHoveredWord(nil)
         }
     }
 

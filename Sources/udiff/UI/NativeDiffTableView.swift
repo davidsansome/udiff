@@ -21,6 +21,302 @@ enum FlatDiffRow {
 private let kCardHorizontalInset: CGFloat = 10.0
 private let kCardCornerRadius: CGFloat = 8.0
 private let kCommentFormRowHeight: CGFloat = 148.0
+private let kCodeGutterWidth: CGFloat = 48.0
+private let kCodeTextLeftPadding: CGFloat = 4.0
+private let kCodeTextRightPadding: CGFloat = 20.0
+
+// MARK: - Custom Scroll View & Container for Synchronized Dual-Pane Horizontal Scrolling
+
+private final class OverlayAwareScroller: NSScroller {
+    weak var targetScrollView: NSScrollView?
+    var onPointerEntered: (() -> Void)?
+    var onPointerExited: (() -> Void)?
+    private var trackingArea: NSTrackingArea?
+
+    override func hitTest(_ point: NSPoint) -> NSView? {
+        guard !isHidden, alphaValue >= 0.05 else { return nil }
+        return super.hitTest(point)
+    }
+
+    override func scrollWheel(with event: NSEvent) {
+        if let targetScrollView {
+            targetScrollView.scrollWheel(with: event)
+        } else {
+            super.scrollWheel(with: event)
+        }
+    }
+
+    override func updateTrackingAreas() {
+        super.updateTrackingAreas()
+        if let trackingArea {
+            removeTrackingArea(trackingArea)
+        }
+        let area = NSTrackingArea(
+            rect: bounds,
+            options: [.mouseEnteredAndExited, .activeInKeyWindow, .inVisibleRect],
+            owner: self,
+            userInfo: nil
+        )
+        addTrackingArea(area)
+        trackingArea = area
+    }
+
+    override func mouseEntered(with event: NSEvent) {
+        super.mouseEntered(with: event)
+        onPointerEntered?()
+    }
+
+    override func mouseExited(with event: NSEvent) {
+        super.mouseExited(with: event)
+        onPointerExited?()
+    }
+}
+
+private final class DiffScrollView: NSScrollView {
+    private enum ScrollAxisLock {
+        case unlocked
+        case horizontal
+        case vertical
+    }
+
+    /// Called with AppKit's `scrollingDeltaX` (or Shift+wheel `scrollingDeltaY`) and `hasPreciseScrollingDeltas`.
+    /// Returns `true` if horizontal scrolling is active (content wider than pane viewport).
+    var onHorizontalScroll: ((_ deltaX: CGFloat, _ isPrecise: Bool) -> Bool)?
+
+    private var axisLock: ScrollAxisLock = .unlocked
+
+    override func scrollWheel(with event: NSEvent) {
+        let isPrecise = event.hasPreciseScrollingDeltas
+        let rawDeltaX = event.scrollingDeltaX
+        let rawDeltaY = event.scrollingDeltaY
+        let phase = event.phase
+        let momentum = event.momentumPhase
+
+        if isPrecise && (phase != [] || momentum != []) {
+            if phase == .began || phase == .mayBegin {
+                axisLock = .unlocked
+            }
+
+            if axisLock == .unlocked && (rawDeltaX != 0 || rawDeltaY != 0) {
+                axisLock = abs(rawDeltaX) > abs(rawDeltaY) ? .horizontal : .vertical
+            }
+
+            defer {
+                if phase == .cancelled || momentum == .ended || momentum == .cancelled {
+                    axisLock = .unlocked
+                }
+            }
+
+            if axisLock == .horizontal {
+                if rawDeltaX != 0 {
+                    let handled = onHorizontalScroll?(rawDeltaX, true) ?? false
+                    if !handled {
+                        super.scrollWheel(with: event)
+                    }
+                } else if rawDeltaY == 0 && (phase == .ended || phase == .cancelled || momentum == .ended || momentum == .cancelled) {
+                    // Keep NSScrollView's gesture phase balanced if .mayBegin/.began was forwarded earlier
+                    super.scrollWheel(with: event)
+                }
+                return
+            }
+
+            super.scrollWheel(with: event)
+            return
+        }
+
+        // Phase-less precise events (e.g. smooth-scrolling mouse drivers) or non-precise mouse wheel
+        axisLock = .unlocked
+
+        // Handle Shift + vertical mouse wheel when macOS hasn't already translated it to deltaX
+        if !isPrecise && rawDeltaX == 0 && rawDeltaY != 0 && event.modifierFlags.contains(.shift) {
+            if onHorizontalScroll?(rawDeltaY, false) == true {
+                return
+            }
+        }
+
+        if rawDeltaX != 0 && (!isPrecise || abs(rawDeltaX) > abs(rawDeltaY)) {
+            let handled = onHorizontalScroll?(rawDeltaX, isPrecise) ?? false
+            if handled && (isPrecise || rawDeltaY == 0) {
+                return
+            }
+        }
+
+        super.scrollWheel(with: event)
+    }
+}
+
+final class DiffScrollContainerView: NSView {
+    fileprivate let scrollView: DiffScrollView
+    fileprivate let horizontalScroller: OverlayAwareScroller
+
+    private var isPointerOverScroller = false
+    private var lastVerticalScrollerHidden: Bool?
+    private var fadeOutTask: Task<Void, Never>?
+    nonisolated(unsafe) private var scrollerStyleObserver: NSObjectProtocol?
+
+    override init(frame frameRect: NSRect) {
+        self.scrollView = DiffScrollView()
+        // Initialize with width > height so AppKit configures NSScroller as horizontal
+        self.horizontalScroller = OverlayAwareScroller(frame: NSRect(x: 0, y: 0, width: 200, height: 15))
+        super.init(frame: frameRect)
+
+        scrollView.hasVerticalScroller = true
+        scrollView.hasHorizontalScroller = false
+        scrollView.horizontalScrollElasticity = .none
+        scrollView.autohidesScrollers = true
+        scrollView.drawsBackground = true
+        scrollView.backgroundColor = UDiffTheme.canvasBg
+
+        horizontalScroller.targetScrollView = scrollView
+        horizontalScroller.controlSize = .regular
+        horizontalScroller.scrollerStyle = NSScroller.preferredScrollerStyle
+        horizontalScroller.isEnabled = true
+        horizontalScroller.isHidden = true
+        horizontalScroller.alphaValue = NSScroller.preferredScrollerStyle == .legacy ? 1.0 : 0.0
+        horizontalScroller.onPointerEntered = { [weak self] in
+            self?.isPointerOverScroller = true
+            self?.revealOverlayScroller(scheduleFade: false)
+        }
+        horizontalScroller.onPointerExited = { [weak self] in
+            self?.isPointerOverScroller = false
+            self?.scheduleOverlayScrollerFade(delay: 0.8)
+        }
+
+        addSubview(scrollView)
+        addSubview(horizontalScroller)
+
+        scrollerStyleObserver = NotificationCenter.default.addObserver(
+            forName: NSScroller.preferredScrollerStyleDidChangeNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            MainActor.assumeIsolated {
+                guard let self else { return }
+                let style = NSScroller.preferredScrollerStyle
+                self.horizontalScroller.scrollerStyle = style
+                if style == .legacy {
+                    self.fadeOutTask?.cancel()
+                    self.horizontalScroller.alphaValue = 1.0
+                } else if !self.horizontalScroller.isHidden {
+                    self.scheduleOverlayScrollerFade(delay: 1.2)
+                }
+                self.needsLayout = true
+            }
+        }
+    }
+
+    @available(*, unavailable)
+    required init?(coder: NSCoder) {
+        fatalError("init(coder:) has not been implemented")
+    }
+
+    deinit {
+        fadeOutTask?.cancel()
+        if let scrollerStyleObserver {
+            NotificationCenter.default.removeObserver(scrollerStyleObserver)
+        }
+    }
+
+    override func layout() {
+        super.layout()
+
+        let style = NSScroller.preferredScrollerStyle
+        horizontalScroller.scrollerStyle = style
+        let scrollerHeight = NSScroller.scrollerWidth(for: .regular, scrollerStyle: style)
+        let showScroller = !horizontalScroller.isHidden
+
+        if showScroller && style == .legacy {
+            horizontalScroller.frame = NSRect(x: 0, y: 0, width: bounds.width, height: scrollerHeight)
+            scrollView.frame = NSRect(
+                x: 0,
+                y: scrollerHeight,
+                width: bounds.width,
+                height: max(0, bounds.height - scrollerHeight)
+            )
+        } else {
+            scrollView.frame = bounds
+            let rightInset: CGFloat = (scrollView.verticalScroller?.isHidden == false) ? scrollerHeight : 0
+            horizontalScroller.frame = NSRect(
+                x: 0,
+                y: 0,
+                width: max(0, bounds.width - rightInset),
+                height: scrollerHeight
+            )
+        }
+    }
+
+    func updateHorizontalScroller(
+        offset: CGFloat,
+        maxOffset: CGFloat,
+        viewportWidth: CGFloat,
+        contentWidth: CGFloat,
+        revealOverlay: Bool = false
+    ) {
+        let shouldHide = maxOffset <= 0.5
+        let visibilityChanged = horizontalScroller.isHidden != shouldHide
+        horizontalScroller.isHidden = shouldHide
+
+        if shouldHide {
+            fadeOutTask?.cancel()
+            horizontalScroller.alphaValue = 0.0
+        } else {
+            horizontalScroller.knobProportion = HorizontalScrollMetrics.knobProportion(
+                viewportWidth: viewportWidth,
+                contentWidth: contentWidth
+            )
+            horizontalScroller.doubleValue = HorizontalScrollMetrics.scrollerValue(
+                offset: offset,
+                maxOffset: maxOffset
+            )
+            if NSScroller.preferredScrollerStyle == .legacy {
+                fadeOutTask?.cancel()
+                horizontalScroller.alphaValue = 1.0
+            } else if revealOverlay || visibilityChanged {
+                revealOverlayScroller(scheduleFade: !isPointerOverScroller)
+            }
+        }
+
+        let verticalHidden = scrollView.verticalScroller?.isHidden ?? true
+        let verticalVisibilityChanged = lastVerticalScrollerHidden != verticalHidden
+        lastVerticalScrollerHidden = verticalHidden
+
+        if visibilityChanged || verticalVisibilityChanged {
+            needsLayout = true
+        }
+    }
+
+    private func revealOverlayScroller(scheduleFade: Bool) {
+        guard !horizontalScroller.isHidden, NSScroller.preferredScrollerStyle == .overlay else { return }
+        fadeOutTask?.cancel()
+        if horizontalScroller.alphaValue < 1.0 {
+            NSAnimationContext.runAnimationGroup { ctx in
+                ctx.duration = 0.12
+                horizontalScroller.animator().alphaValue = 1.0
+            }
+        }
+        if scheduleFade {
+            scheduleOverlayScrollerFade(delay: 1.2)
+        }
+    }
+
+    private func scheduleOverlayScrollerFade(delay: TimeInterval) {
+        guard NSScroller.preferredScrollerStyle == .overlay else { return }
+        fadeOutTask?.cancel()
+        fadeOutTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(nanoseconds: UInt64(delay * 1_000_000_000))
+            guard !Task.isCancelled, let self else { return }
+            self.fadeOutOverlayScroller()
+        }
+    }
+
+    private func fadeOutOverlayScroller() {
+        guard !isPointerOverScroller, NSScroller.preferredScrollerStyle == .overlay else { return }
+        NSAnimationContext.runAnimationGroup { ctx in
+            ctx.duration = 0.25
+            horizontalScroller.animator().alphaValue = 0.0
+        }
+    }
+}
 
 // MARK: - SwiftUI Bridge for Native AppKit NSTableView
 
@@ -42,13 +338,9 @@ struct NativeDiffTableView: NSViewRepresentable {
         Coordinator(session: session, findController: findController, scrollToFileID: $scrollToFileID)
     }
 
-    func makeNSView(context: Context) -> NSScrollView {
-        let scrollView = NSScrollView()
-        scrollView.hasVerticalScroller = true
-        scrollView.hasHorizontalScroller = false
-        scrollView.autohidesScrollers = true
-        scrollView.drawsBackground = true
-        scrollView.backgroundColor = UDiffTheme.canvasBg
+    func makeNSView(context: Context) -> DiffScrollContainerView {
+        let containerView = DiffScrollContainerView()
+        let scrollView = containerView.scrollView
 
         let tableView = DiffNSTableView()
         tableView.headerView = nil
@@ -68,7 +360,7 @@ struct NativeDiffTableView: NSViewRepresentable {
         tableView.dataSource = context.coordinator
 
         scrollView.documentView = tableView
-        context.coordinator.attach(scrollView: scrollView, tableView: tableView)
+        context.coordinator.attach(containerView: containerView, scrollView: scrollView, tableView: tableView)
         context.coordinator.sync(
             session: session,
             contextLines: contextLines,
@@ -82,10 +374,10 @@ struct NativeDiffTableView: NSViewRepresentable {
             findQuery: findQuery,
             findCaseSensitive: findCaseSensitive
         )
-        return scrollView
+        return containerView
     }
 
-    func updateNSView(_ scrollView: NSScrollView, context: Context) {
+    func updateNSView(_ containerView: DiffScrollContainerView, context: Context) {
         context.coordinator.scrollToFileIDBinding = $scrollToFileID
         let didChangeDoc = context.coordinator.sync(
             session: session,
@@ -125,7 +417,8 @@ struct NativeDiffTableView: NSViewRepresentable {
         private var findController: DiffFindController
         var scrollToFileIDBinding: Binding<String?>
 
-        private weak var scrollView: NSScrollView?
+        private weak var containerView: DiffScrollContainerView?
+        private weak var scrollView: DiffScrollView?
         private weak var tableView: DiffNSTableView?
 
         private var flatRows: [FlatDiffRow] = []
@@ -134,6 +427,13 @@ struct NativeDiffTableView: NSViewRepresentable {
         private var fileYRange: [(fileID: String, minY: CGFloat, maxY: CGFloat)] = []
         private var fontSize: CGFloat = 11.0
         private var contextLines: Int = 6
+
+        private var horizontalScrollOffset: CGFloat = 0
+        private var maxExpandedUTF16Length: Int = 0
+        private var nonASCIICandidateLines: [String] = []
+        private var maxCodeContentWidth: CGFloat = 0
+        private var codeViewportWidth: CGFloat = 0
+        private var maxHorizontalScrollOffset: CGFloat = 0
 
         private var lastDocID: String = ""
         private var lastContextLines: Int = -1
@@ -161,6 +461,7 @@ struct NativeDiffTableView: NSViewRepresentable {
         private var scrollAnimationGeneration: Int = 0
         private var lastFocusCheckTime: CFAbsoluteTime = 0
         nonisolated(unsafe) private var scrollObserver: NSObjectProtocol?
+        nonisolated(unsafe) private var frameObserver: NSObjectProtocol?
         nonisolated(unsafe) private var windowKeyObserver: NSObjectProtocol?
         nonisolated(unsafe) private var windowResignObserver: NSObjectProtocol?
 
@@ -177,6 +478,9 @@ struct NativeDiffTableView: NSViewRepresentable {
             findDebounceWorkItem?.cancel()
             if let scrollObserver {
                 NotificationCenter.default.removeObserver(scrollObserver)
+            }
+            if let frameObserver {
+                NotificationCenter.default.removeObserver(frameObserver)
             }
             if let windowKeyObserver {
                 NotificationCenter.default.removeObserver(windowKeyObserver)
@@ -204,9 +508,18 @@ struct NativeDiffTableView: NSViewRepresentable {
             }
         }
 
-        func attach(scrollView: NSScrollView, tableView: DiffNSTableView) {
+        fileprivate func attach(containerView: DiffScrollContainerView, scrollView: DiffScrollView, tableView: DiffNSTableView) {
+            self.containerView = containerView
             self.scrollView = scrollView
             self.tableView = tableView
+
+            scrollView.onHorizontalScroll = { [weak self] deltaX, isPrecise in
+                guard let self else { return false }
+                return self.handleHorizontalScrollWheel(deltaX: deltaX, isPrecise: isPrecise)
+            }
+
+            containerView.horizontalScroller.target = self
+            containerView.horizontalScroller.action = #selector(handleHorizontalScrollerAction(_:))
 
             scrollView.contentView.postsBoundsChangedNotifications = true
             scrollObserver = NotificationCenter.default.addObserver(
@@ -216,6 +529,16 @@ struct NativeDiffTableView: NSViewRepresentable {
             ) { [weak self] _ in
                 MainActor.assumeIsolated {
                     self?.handleScrollBoundsChanged()
+                }
+            }
+            scrollView.contentView.postsFrameChangedNotifications = true
+            frameObserver = NotificationCenter.default.addObserver(
+                forName: NSView.frameDidChangeNotification,
+                object: scrollView.contentView,
+                queue: .main
+            ) { [weak self] _ in
+                MainActor.assumeIsolated {
+                    self?.updateHorizontalMetrics()
                 }
             }
             windowKeyObserver = NotificationCenter.default.addObserver(
@@ -298,10 +621,12 @@ struct NativeDiffTableView: NSViewRepresentable {
                     isProgrammaticScroll = true
                     defer { isProgrammaticScroll = false }
 
+                    horizontalScrollOffset = 0
                     // Cancel any in-flight scroll animation and scroll to top before reloadData
                     // so NSTableView populates rows starting at 0, then lay out and pin to top again.
                     scrollToTop()
                     rebuildFlatRows()
+                    recomputeMaxCodeContentWidth()
                     if isFindPresented {
                         recomputeFind(scrollToMatch: false, deferControllerUpdate: true)
                     } else {
@@ -309,9 +634,11 @@ struct NativeDiffTableView: NSViewRepresentable {
                     }
                     tableView?.reloadData()
                     tableView?.layoutSubtreeIfNeeded()
+                    updateHorizontalMetrics()
                     scrollToTop()
                 } else {
                     rebuildFlatRows()
+                    recomputeMaxCodeContentWidth()
                     if isFindPresented {
                         recomputeFind(scrollToMatch: false, deferControllerUpdate: true)
                     } else {
@@ -319,6 +646,7 @@ struct NativeDiffTableView: NSViewRepresentable {
                     }
                     tableView?.reloadData()
                     tableView?.layoutSubtreeIfNeeded()
+                    updateHorizontalMetrics()
                     if let scrollView {
                         let clipView = scrollView.contentView
                         let clampedOrigin = clipView.constrainBoundsRect(clipView.bounds).origin
@@ -342,6 +670,131 @@ struct NativeDiffTableView: NSViewRepresentable {
                 }
             }
             return docChanged
+        }
+
+        // MARK: - Synchronized Dual-Pane Horizontal Scrolling
+
+        private func recomputeMaxCodeContentWidth() {
+            let metrics = FontMetricsCache.metrics(for: fontSize)
+            var maxTextWidth = CGFloat(maxExpandedUTF16Length) * metrics.advance
+            for candidate in nonASCIICandidateLines {
+                let expanded = candidate.contains("\t")
+                    ? candidate.replacingOccurrences(of: "\t", with: "    ")
+                    : candidate
+                let measured = (expanded as NSString).size(withAttributes: [.font: metrics.font]).width
+                if measured > maxTextWidth {
+                    maxTextWidth = measured
+                }
+            }
+            maxCodeContentWidth = maxTextWidth > 0
+                ? (kCodeTextLeftPadding + maxTextWidth + kCodeTextRightPadding)
+                : 0
+        }
+
+        private func updateHorizontalMetrics() {
+            let containerWidth = scrollView?.contentView.bounds.width ?? 0
+            codeViewportWidth = HorizontalScrollMetrics.codeViewportWidth(
+                containerWidth: containerWidth,
+                cardHorizontalInset: kCardHorizontalInset,
+                gutterWidth: kCodeGutterWidth
+            )
+            maxHorizontalScrollOffset = HorizontalScrollMetrics.maxOffset(
+                contentWidth: maxCodeContentWidth,
+                viewportWidth: codeViewportWidth
+            )
+            let clamped = HorizontalScrollMetrics.clampedOffset(
+                horizontalScrollOffset,
+                maxOffset: maxHorizontalScrollOffset
+            )
+            if abs(clamped - horizontalScrollOffset) > 0.01 || (clamped == 0 && horizontalScrollOffset != 0) {
+                horizontalScrollOffset = clamped
+                applyHorizontalScrollOffsetToVisibleCells()
+            }
+            containerView?.updateHorizontalScroller(
+                offset: horizontalScrollOffset,
+                maxOffset: maxHorizontalScrollOffset,
+                viewportWidth: codeViewportWidth,
+                contentWidth: maxCodeContentWidth
+            )
+        }
+
+        private func setHorizontalScrollOffset(_ newOffset: CGFloat, revealOverlay: Bool = true) {
+            let clamped = HorizontalScrollMetrics.clampedOffset(
+                newOffset,
+                maxOffset: maxHorizontalScrollOffset
+            )
+            guard abs(clamped - horizontalScrollOffset) > 0.01 || (clamped == 0 && horizontalScrollOffset != 0) else {
+                if revealOverlay {
+                    containerView?.updateHorizontalScroller(
+                        offset: horizontalScrollOffset,
+                        maxOffset: maxHorizontalScrollOffset,
+                        viewportWidth: codeViewportWidth,
+                        contentWidth: maxCodeContentWidth,
+                        revealOverlay: true
+                    )
+                }
+                return
+            }
+            horizontalScrollOffset = clamped
+            applyHorizontalScrollOffsetToVisibleCells()
+            HoverWordBroadcaster.shared.refreshHoveredWord(in: tableView?.window)
+            containerView?.updateHorizontalScroller(
+                offset: horizontalScrollOffset,
+                maxOffset: maxHorizontalScrollOffset,
+                viewportWidth: codeViewportWidth,
+                contentWidth: maxCodeContentWidth,
+                revealOverlay: revealOverlay
+            )
+        }
+
+        private func applyHorizontalScrollOffsetToVisibleCells() {
+            guard let tableView else { return }
+            let offset = horizontalScrollOffset
+            tableView.enumerateAvailableRowViews { rowView, _ in
+                if rowView.numberOfColumns > 0,
+                   let cell = rowView.view(atColumn: 0) as? CodeRowCellView {
+                    cell.setHorizontalScrollOffset(offset)
+                }
+            }
+        }
+
+        private func handleHorizontalScrollWheel(deltaX: CGFloat, isPrecise: Bool) -> Bool {
+            guard maxHorizontalScrollOffset > 0.5 else { return false }
+            let stepWidth = FontMetricsCache.metrics(for: fontSize).advance * 3.0
+            let nextOffset = HorizontalScrollMetrics.updatedOffset(
+                current: horizontalScrollOffset,
+                deltaX: deltaX,
+                isPrecise: isPrecise,
+                stepWidth: stepWidth,
+                maxOffset: maxHorizontalScrollOffset
+            )
+            setHorizontalScrollOffset(nextOffset)
+            return true
+        }
+
+        @objc private func handleHorizontalScrollerAction(_ sender: NSScroller) {
+            guard maxHorizontalScrollOffset > 0.5 else { return }
+            let pageStep = max(codeViewportWidth * 0.85, 40.0)
+            let lineStep = max(FontMetricsCache.metrics(for: fontSize).advance * 4.0, 28.0)
+
+            switch sender.hitPart {
+            case .knob, .knobSlot:
+                let nextOffset = HorizontalScrollMetrics.offset(
+                    forScrollerValue: sender.doubleValue,
+                    maxOffset: maxHorizontalScrollOffset
+                )
+                setHorizontalScrollOffset(nextOffset)
+            case .decrementPage:
+                setHorizontalScrollOffset(horizontalScrollOffset - pageStep)
+            case .incrementPage:
+                setHorizontalScrollOffset(horizontalScrollOffset + pageStep)
+            case .decrementLine:
+                setHorizontalScrollOffset(horizontalScrollOffset - lineStep)
+            case .incrementLine:
+                setHorizontalScrollOffset(horizontalScrollOffset + lineStep)
+            default:
+                break
+            }
         }
 
         private func scrollToTop() {
@@ -377,6 +830,36 @@ struct NativeDiffTableView: NSViewRepresentable {
             var startMap: [String: Int] = [:]
             var codeRangeMap: [String: ClosedRange<Int>] = [:]
             var ranges: [(String, CGFloat, CGFloat)] = []
+            var maxExpandedLen = 0
+            var maxNonASCIIEstCols = 0
+            var nonASCIICandidates: [String] = []
+
+            func recordLineWidth(_ text: String?) {
+                guard let text, !text.isEmpty else { return }
+                let len = HorizontalScrollMetrics.expandedUTF16Length(of: text)
+                if len > maxExpandedLen {
+                    maxExpandedLen = len
+                }
+                if !text.utf8.allSatisfy({ $0 < 128 }) {
+                    // Estimate visual columns counting wide glyphs (CJK / emoji, U+1100+) as 2 columns
+                    var estCols = 0
+                    for scalar in text.unicodeScalars {
+                        if scalar.value == 9 {
+                            estCols += 4
+                        } else if scalar.value >= 0x1100 {
+                            estCols += 2
+                        } else {
+                            estCols += 1
+                        }
+                    }
+                    if estCols > maxNonASCIIEstCols {
+                        maxNonASCIIEstCols = estCols
+                        nonASCIICandidates = [text]
+                    } else if estCols == maxNonASCIIEstCols && nonASCIICandidates.count < 8 {
+                        nonASCIICandidates.append(text)
+                    }
+                }
+            }
 
             let codeRowH = ceil(fontSize * 1.55)
             var currentY: CGFloat = 0
@@ -417,6 +900,8 @@ struct NativeDiffTableView: NSViewRepresentable {
                             if firstCodeRow == nil { firstCodeRow = rowIdx }
                             lastCodeRow = rowIdx
                             rows.append(.codeRow(file: file, row: sbsRow))
+                            recordLineWidth(sbsRow.oldText)
+                            recordLineWidth(sbsRow.newText)
                             currentY += codeRowH
 
                             if !fileComments.isEmpty {
@@ -468,6 +953,8 @@ struct NativeDiffTableView: NSViewRepresentable {
             self.fileStartRowIndex = startMap
             self.fileCodeRowRange = codeRangeMap
             self.fileYRange = ranges
+            self.maxExpandedUTF16Length = maxExpandedLen
+            self.nonASCIICandidateLines = nonASCIICandidates
         }
 
         // MARK: - Find in Diff
@@ -1154,6 +1641,7 @@ struct NativeDiffTableView: NSViewRepresentable {
                 scrollToFileIDBinding.wrappedValue = nil
                 return
             }
+            setHorizontalScrollOffset(0, revealOverlay: false)
             scrollAnimationGeneration += 1
             let generation = scrollAnimationGeneration
             isProgrammaticScroll = true
@@ -1256,6 +1744,7 @@ struct NativeDiffTableView: NSViewRepresentable {
                     newFindMatches: findResult.newMatchesByRow[row] ?? [],
                     activeOldFindMatch: findResult.activeRange(forRow: row, side: .old, rowKind: sbsRow.kind, activeMatchIndex: activeIdx),
                     activeNewFindMatch: findResult.activeRange(forRow: row, side: .new, rowKind: sbsRow.kind, activeMatchIndex: activeIdx),
+                    horizontalScrollOffset: horizontalScrollOffset,
                     onAddComment: { [weak self] side, lineNumber, snippet in
                         self?.session.beginComment(
                             file: file,
@@ -1543,6 +2032,7 @@ final class CodeRowCellView: NSView {
     private var hoveredWord: String?
     private var oldHoverMatches: [CharacterRange] = []
     private var newHoverMatches: [CharacterRange] = []
+    private var horizontalScrollOffset: CGFloat = 0
 
     private var oldSelectionSlice: DiffRowSelectionSlice?
     private var newSelectionSlice: DiffRowSelectionSlice?
@@ -1553,8 +2043,8 @@ final class CodeRowCellView: NSView {
     private var activeOldFindMatch: CharacterRange?
     private var activeNewFindMatch: CharacterRange?
 
-    private let gutterWidth: CGFloat = 48.0
-    private let textLeftPadding: CGFloat = 4.0
+    private let gutterWidth: CGFloat = kCodeGutterWidth
+    private let textLeftPadding: CGFloat = kCodeTextLeftPadding
 
     override var isFlipped: Bool { true }
     override var isOpaque: Bool { true }
@@ -1618,6 +2108,7 @@ final class CodeRowCellView: NSView {
         newFindMatches: [CharacterRange],
         activeOldFindMatch: CharacterRange?,
         activeNewFindMatch: CharacterRange?,
+        horizontalScrollOffset: CGFloat,
         onAddComment: @escaping (DiffSide, Int, String) -> Void
     ) {
         self.onAddComment = onAddComment
@@ -1632,6 +2123,8 @@ final class CodeRowCellView: NSView {
             || self.newFindMatches != newFindMatches
             || self.activeOldFindMatch != activeOldFindMatch
             || self.activeNewFindMatch != activeNewFindMatch
+        let offsetChanged = abs(self.horizontalScrollOffset - horizontalScrollOffset) > 0.01
+            || (horizontalScrollOffset == 0 && self.horizontalScrollOffset != 0)
 
         if rowChanged {
             self.row = row
@@ -1653,17 +2146,26 @@ final class CodeRowCellView: NSView {
         self.newFindMatches = newFindMatches
         self.activeOldFindMatch = activeOldFindMatch
         self.activeNewFindMatch = activeNewFindMatch
+        self.horizontalScrollOffset = horizontalScrollOffset
 
         if rowChanged || fontChanged || tokensChanged {
             cachedOldCTLine = nil
             cachedNewCTLine = nil
             needsDisplay = true
-        } else if selectionChanged || findChanged {
+        } else if selectionChanged || findChanged || offsetChanged {
             needsDisplay = true
         }
         if rowChanged {
             window?.invalidateCursorRects(for: self)
         }
+    }
+
+    func setHorizontalScrollOffset(_ offset: CGFloat) {
+        guard abs(horizontalScrollOffset - offset) > 0.01 || (offset == 0 && horizontalScrollOffset != 0) else {
+            return
+        }
+        horizontalScrollOffset = offset
+        needsDisplay = true
     }
 
     func updateTokens(oldTokens: [SyntaxToken], newTokens: [SyntaxToken]) {
@@ -1730,8 +2232,8 @@ final class CodeRowCellView: NSView {
         let cardWidth = max(0, bounds.width - kCardHorizontalInset * 2)
         let halfW = floor(cardWidth / 2.0)
         let codeOriginX = (side == .old)
-            ? (cardLeft + gutterWidth + textLeftPadding)
-            : (cardLeft + halfW + 1 + gutterWidth + textLeftPadding)
+            ? (cardLeft + gutterWidth + textLeftPadding - horizontalScrollOffset)
+            : (cardLeft + halfW + 1 + gutterWidth + textLeftPadding - horizontalScrollOffset)
         let expanded = (side == .old) ? oldExpanded : newExpanded
         let maxLen = (expanded as NSString).length
         guard maxLen > 0 else { return 0 }
@@ -1772,8 +2274,8 @@ final class CodeRowCellView: NSView {
         let cardWidth = max(0, bounds.width - kCardHorizontalInset * 2)
         let halfW = floor(cardWidth / 2.0)
         let codeOriginX = (side == .old)
-            ? (cardLeft + gutterWidth + textLeftPadding)
-            : (cardLeft + halfW + 1 + gutterWidth + textLeftPadding)
+            ? (cardLeft + gutterWidth + textLeftPadding - horizontalScrollOffset)
+            : (cardLeft + halfW + 1 + gutterWidth + textLeftPadding - horizontalScrollOffset)
         let expanded = (side == .old) ? oldExpanded : newExpanded
         let maxLen = (expanded as NSString).length
         guard maxLen > 0 else { return 0 }
@@ -1819,18 +2321,22 @@ final class CodeRowCellView: NSView {
         let p = convert(windowPoint, from: nil)
         let cardLeft = kCardHorizontalInset
         let cardWidth = max(0, bounds.width - kCardHorizontalInset * 2)
-        guard p.x >= cardLeft && p.x <= cardLeft + cardWidth else { return nil }
         let localX = p.x - cardLeft
+        guard localX >= 0 && localX <= cardWidth else { return nil }
         let halfW = floor(cardWidth / 2.0)
 
         if localX < halfW {
-            guard localX >= gutterWidth + textLeftPadding else { return nil }
+            guard localX >= gutterWidth else { return nil }
+            guard (localX - gutterWidth) - textLeftPadding + horizontalScrollOffset >= 0 else { return nil }
             let col = characterIndex(forLocalX: p.x, side: .old)
             return WordMatcher.word(atUTF16Offset: col, in: oldExpanded)
-        } else {
-            guard localX >= halfW + 1.0 + gutterWidth + textLeftPadding else { return nil }
+        } else if localX >= halfW + 1.0 {
+            guard localX >= halfW + 1.0 + gutterWidth else { return nil }
+            guard (localX - halfW - 1.0 - gutterWidth) - textLeftPadding + horizontalScrollOffset >= 0 else { return nil }
             let col = characterIndex(forLocalX: p.x, side: .new)
             return WordMatcher.word(atUTF16Offset: col, in: newExpanded)
+        } else {
+            return nil
         }
     }
 
@@ -2039,11 +2545,23 @@ final class CodeRowCellView: NSView {
             numStr.draw(at: NSPoint(x: numX, y: numY), withAttributes: numAttrs)
         }
 
-        guard let originalText else { return }
+        guard let originalText else {
+            if horizontalScrollOffset > 0.5 {
+                ctx.setFillColor(NSColor.separatorColor.withAlphaComponent(0.35).cgColor)
+                ctx.fill(CGRect(x: originX + gutterWidth, y: 0, width: 1, height: height))
+            }
+            return
+        }
         let hasText = !expandedText.isEmpty
-        guard hasText || selectionSlice != nil else { return }
+        guard hasText || selectionSlice != nil else {
+            if horizontalScrollOffset > 0.5 {
+                ctx.setFillColor(NSColor.separatorColor.withAlphaComponent(0.35).cgColor)
+                ctx.fill(CGRect(x: originX + gutterWidth, y: 0, width: 1, height: height))
+            }
+            return
+        }
 
-        let codeOriginX = originX + gutterWidth + textLeftPadding
+        let codeOriginX = originX + gutterWidth + textLeftPadding - horizontalScrollOffset
         let codeClipRect = CGRect(x: originX + gutterWidth, y: 0, width: max(0, paneWidth - gutterWidth), height: height)
 
         ctx.saveGState()
@@ -2130,6 +2648,12 @@ final class CodeRowCellView: NSView {
         }
 
         ctx.restoreGState()
+
+        // Subtle separator on the right edge of the gutter when code is scrolled horizontally
+        if horizontalScrollOffset > 0.5 {
+            ctx.setFillColor(NSColor.separatorColor.withAlphaComponent(0.35).cgColor)
+            ctx.fill(CGRect(x: originX + gutterWidth, y: 0, width: 1, height: height))
+        }
     }
 }
 

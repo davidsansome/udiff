@@ -1502,4 +1502,123 @@ final class UDiffCoreTests: XCTestCase {
         let empty = DiffFindEngine.search(query: "", caseSensitive: false, in: rows)
         XCTAssertTrue(empty.matches.isEmpty)
     }
+
+    // MARK: - Synchronized Dual-Pane Horizontal Scroll Metrics
+
+    func testHorizontalScrollExpandedLengthAndViewportBounds() {
+        XCTAssertEqual(HorizontalScrollMetrics.expandedUTF16Length(of: ""), 0)
+        XCTAssertEqual(HorizontalScrollMetrics.expandedUTF16Length(of: "let x = 1"), 9)
+        XCTAssertEqual(HorizontalScrollMetrics.expandedUTF16Length(of: "\t\treturn value"), 8 + 12)
+
+        // Container 1020pt, inset 10pt -> card 1000pt -> halfW 500pt
+        // Left pane code = 500 - 48 = 452pt; right pane code = (1000 - 500 - 1) - 48 = 451pt -> min = 451pt
+        let viewportW = HorizontalScrollMetrics.codeViewportWidth(
+            containerWidth: 1020,
+            cardHorizontalInset: 10,
+            gutterWidth: 48
+        )
+        XCTAssertEqual(viewportW, 451)
+
+        // Short content fits without scrolling
+        XCTAssertEqual(HorizontalScrollMetrics.maxOffset(contentWidth: 300, viewportWidth: viewportW), 0)
+        // Long content yields exact scrollable range
+        XCTAssertEqual(HorizontalScrollMetrics.maxOffset(contentWidth: 951, viewportWidth: viewportW), 500)
+        // Tiny container never produces negative viewport width
+        XCTAssertEqual(
+            HorizontalScrollMetrics.codeViewportWidth(containerWidth: 40, cardHorizontalInset: 10, gutterWidth: 48),
+            0
+        )
+    }
+
+    func testHorizontalScrollDeltaClampingAndScrollerMapping() {
+        // Precise trackpad delta: negative deltaX scrolls content left (increases offset)
+        XCTAssertEqual(
+            HorizontalScrollMetrics.updatedOffset(current: 0, deltaX: -40, isPrecise: true, stepWidth: 20, maxOffset: 200),
+            40
+        )
+        // Clamps at maxOffset and 0
+        XCTAssertEqual(
+            HorizontalScrollMetrics.updatedOffset(current: 180, deltaX: -50, isPrecise: true, stepWidth: 20, maxOffset: 200),
+            200
+        )
+        XCTAssertEqual(
+            HorizontalScrollMetrics.updatedOffset(current: 20, deltaX: 50, isPrecise: true, stepWidth: 20, maxOffset: 200),
+            0
+        )
+        // Non-precise wheel delta scales by stepWidth
+        XCTAssertEqual(
+            HorizontalScrollMetrics.updatedOffset(current: 10, deltaX: -3, isPrecise: false, stepWidth: 24, maxOffset: 200),
+            82
+        )
+
+        // Scroller knob proportion and bidirectional value mapping
+        XCTAssertEqual(HorizontalScrollMetrics.knobProportion(viewportWidth: 400, contentWidth: 800), 0.5, accuracy: 0.0001)
+        XCTAssertEqual(HorizontalScrollMetrics.knobProportion(viewportWidth: 400, contentWidth: 200), 1.0, accuracy: 0.0001)
+        XCTAssertEqual(HorizontalScrollMetrics.knobProportion(viewportWidth: 10, contentWidth: 10_000), 0.05, accuracy: 0.0001)
+
+        XCTAssertEqual(HorizontalScrollMetrics.scrollerValue(offset: 125, maxOffset: 500), 0.25, accuracy: 0.0001)
+        XCTAssertEqual(HorizontalScrollMetrics.offset(forScrollerValue: 0.25, maxOffset: 500), 125, accuracy: 0.0001)
+        XCTAssertEqual(HorizontalScrollMetrics.scrollerValue(offset: 10, maxOffset: 0), 0, accuracy: 0.0001)
+    }
+
+    func testHorizontalScrollHitTestAccountsForOffsetInBothPanes() {
+        let cardWidth: CGFloat = 1000 // halfW = 500, center divider at [500, 501)
+        let gutterWidth: CGFloat = 48
+        let textLeftPadding: CGFloat = 4
+        let advance: CGFloat = 8
+
+        // Inside left gutter -> nil
+        XCTAssertNil(HorizontalScrollMetrics.hitTestColumn(
+            localX: 20,
+            cardWidth: cardWidth,
+            gutterWidth: gutterWidth,
+            textLeftPadding: textLeftPadding,
+            horizontalScrollOffset: 80,
+            advance: advance
+        ))
+
+        // On center 1pt divider -> nil
+        XCTAssertNil(HorizontalScrollMetrics.hitTestColumn(
+            localX: 500.5,
+            cardWidth: cardWidth,
+            gutterWidth: gutterWidth,
+            textLeftPadding: textLeftPadding,
+            horizontalScrollOffset: 80,
+            advance: advance
+        ))
+
+        // Inside right gutter -> nil
+        XCTAssertNil(HorizontalScrollMetrics.hitTestColumn(
+            localX: 501 + 20,
+            cardWidth: cardWidth,
+            gutterWidth: gutterWidth,
+            textLeftPadding: textLeftPadding,
+            horizontalScrollOffset: 80,
+            advance: advance
+        ))
+
+        // Left pane scrolled by 80pt (10 columns): pointer at first visible char -> col 10
+        let leftHit = HorizontalScrollMetrics.hitTestColumn(
+            localX: gutterWidth + textLeftPadding + 1,
+            cardWidth: cardWidth,
+            gutterWidth: gutterWidth,
+            textLeftPadding: textLeftPadding,
+            horizontalScrollOffset: 80,
+            advance: advance
+        )
+        XCTAssertEqual(leftHit?.side, .old)
+        XCTAssertEqual(leftHit?.column, 10)
+
+        // Right pane scrolled by same 80pt (10 columns): pointer at same relative position -> col 10
+        let rightHit = HorizontalScrollMetrics.hitTestColumn(
+            localX: 501 + gutterWidth + textLeftPadding + 1,
+            cardWidth: cardWidth,
+            gutterWidth: gutterWidth,
+            textLeftPadding: textLeftPadding,
+            horizontalScrollOffset: 80,
+            advance: advance
+        )
+        XCTAssertEqual(rightHit?.side, .new)
+        XCTAssertEqual(rightHit?.column, 10)
+    }
 }
