@@ -410,9 +410,14 @@ final class UDiffAppState {
             UserDefaults.standard.set(Double(fontSize), forKey: "udiff.fontSize.v2")
         }
     }
-    var isLoading: Bool = false
+    private var inFlightOpens: Int = 0
+    private var inFlightCommitLoads: Int = 0
+    var hasInFlightOpens: Bool { inFlightOpens > 0 }
+    var isLoading: Bool { inFlightOpens > 0 || inFlightCommitLoads > 0 }
     var errorMessage: String?
     var showOpenSheet: Bool = false
+    /// Invoked when the last open session is submitted; closing the main window terminates the app.
+    @ObservationIgnored var onRequestWindowClose: (() -> Void)?
 
     init() {
         let savedContext = UserDefaults.standard.object(forKey: "udiff.contextLines") as? Int
@@ -435,14 +440,15 @@ final class UDiffAppState {
         completion: (@Sendable (IPCResponse) -> Void)? = nil
     ) {
         let clampedOverride = overrideContext.map { max(0, min(50, $0)) }
-        isLoading = true
+        inFlightOpens += 1
         errorMessage = nil
 
         DispatchQueue.global(qos: .userInitiated).async {
             do {
                 let doc = try DiffLoader.load(source: source, customTitle: title)
                 Task { @MainActor in
-                    self.isLoading = false
+                    assert(self.inFlightOpens > 0)
+                    self.inFlightOpens -= 1
                     let session = DiffSession(
                         id: requestID,
                         document: doc,
@@ -459,7 +465,8 @@ final class UDiffAppState {
                 }
             } catch {
                 Task { @MainActor in
-                    self.isLoading = false
+                    assert(self.inFlightOpens > 0)
+                    self.inFlightOpens -= 1
                     self.errorMessage = error.localizedDescription
                     completion?(IPCResponse(ok: false, error: error.localizedDescription))
                 }
@@ -472,7 +479,7 @@ final class UDiffAppState {
               branch.activeCommitSHA != commitSHA else { return }
 
         let previousBranch = branch
-        isLoading = true
+        inFlightCommitLoads += 1
         errorMessage = nil
 
         DispatchQueue.global(qos: .userInitiated).async {
@@ -522,12 +529,14 @@ final class UDiffAppState {
                 }
                 let finalDoc = loaded
                 Task { @MainActor in
-                    self.isLoading = false
+                    assert(self.inFlightCommitLoads > 0)
+                    self.inFlightCommitLoads -= 1
                     session.replaceDocument(finalDoc)
                 }
             } catch {
                 Task { @MainActor in
-                    self.isLoading = false
+                    assert(self.inFlightCommitLoads > 0)
+                    self.inFlightCommitLoads -= 1
                     self.errorMessage = error.localizedDescription
                 }
             }
@@ -549,6 +558,9 @@ final class UDiffAppState {
             sessions.removeAll { $0.id == session.id }
             if activeSessionID == session.id {
                 activeSessionID = sessions.last?.id
+            }
+            if sessions.isEmpty {
+                onRequestWindowClose?()
             }
         }
     }

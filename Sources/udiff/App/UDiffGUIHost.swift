@@ -20,6 +20,15 @@ final class UDiffAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate 
             ScrollProfiler.shared.start()
         }
         setupMenuBar()
+        state.onRequestWindowClose = { [weak self] in
+            DispatchQueue.main.async {
+                guard let self, self.state.sessions.isEmpty, !self.state.hasInFlightOpens else { return }
+                self.ipcServer?.stop()
+                self.ipcServer = nil
+                self.window?.close()
+                NSApp.terminate(nil)
+            }
+        }
         createAndShowMainWindow()
         startIPCServer()
 
@@ -47,6 +56,12 @@ final class UDiffAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate 
         true
     }
 
+    func windowWillClose(_ notification: Notification) {
+        if (notification.object as? NSWindow) === window {
+            window = nil
+        }
+    }
+
     func applicationWillTerminate(_ notification: Notification) {
         state.finishAllWaitingSessions()
         ipcServer?.stop()
@@ -70,6 +85,7 @@ final class UDiffAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate 
         let hosting = NSHostingController(rootView: rootView)
 
         let win = NSWindow(contentViewController: hosting)
+        win.isReleasedWhenClosed = false
         win.title = "μdiff"
         win.acceptsMouseMovedEvents = true
         win.styleMask = [.titled, .closable, .miniaturizable, .resizable]
@@ -82,6 +98,9 @@ final class UDiffAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate 
     }
 
     private func bringToFront() {
+        if ipcServer == nil {
+            startIPCServer()
+        }
         if window == nil {
             createAndShowMainWindow()
         }
