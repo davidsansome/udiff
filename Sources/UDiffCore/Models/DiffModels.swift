@@ -404,10 +404,19 @@ public enum GitRepoLocation: Codable, Sendable, Equatable {
     case local(repoRoot: String)
     case remote(url: String)
     case githubPR(remoteURL: String, host: String, owner: String, repo: String, number: Int, title: String)
+
+    /// Web URL for viewing the pull request in a browser when this location represents a GitHub PR.
+    public var pullRequestWebURL: URL? {
+        guard case .githubPR(_, let host, let owner, let repo, let number, _) = self else {
+            return nil
+        }
+        return GitHubPRReference(host: host, owner: owner, repo: repo, number: number).url
+    }
 }
 
 public struct BranchCommitContext: Sendable {
     public let repoLocation: GitRepoLocation
+    public let webContext: RepoWebContext?
     public let branchName: String?
     public let activeCommitSHA: String
     public let commits: [CommitInfo]
@@ -416,9 +425,11 @@ public struct BranchCommitContext: Sendable {
         repoLocation: GitRepoLocation,
         branchName: String?,
         activeCommitSHA: String,
-        commits: [CommitInfo]
+        commits: [CommitInfo],
+        webContext: RepoWebContext? = nil
     ) {
         self.repoLocation = repoLocation
+        self.webContext = webContext ?? repoLocation.webContext
         self.branchName = branchName
         self.activeCommitSHA = activeCommitSHA
         self.commits = commits

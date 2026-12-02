@@ -503,6 +503,165 @@ final class UDiffCoreTests: XCTestCase {
         XCTAssertTrue(capturedRequests[2].waitForReview)
     }
 
+    func testGitRepoLocationPullRequestWebURL() {
+        let githubPR = GitRepoLocation.githubPR(
+            remoteURL: "https://github.com/octocat/hello-world.git",
+            host: "github.com",
+            owner: "octocat",
+            repo: "hello-world",
+            number: 123,
+            title: "Fix bug"
+        )
+        let expectedRef = GitHubPRReference(host: "github.com", owner: "octocat", repo: "hello-world", number: 123)
+        XCTAssertEqual(githubPR.pullRequestWebURL?.absoluteString, expectedRef.webURL)
+        XCTAssertEqual(githubPR.pullRequestWebURL?.absoluteString, "https://github.com/octocat/hello-world/pull/123")
+
+        let enterprisePR = GitRepoLocation.githubPR(
+            remoteURL: "https://git.corp.example/team/app.git",
+            host: "git.corp.example",
+            owner: "team",
+            repo: "app",
+            number: 42,
+            title: "Enterprise PR"
+        )
+        XCTAssertEqual(enterprisePR.pullRequestWebURL?.absoluteString, "https://git.corp.example/team/app/pull/42")
+
+        XCTAssertNil(GitRepoLocation.local(repoRoot: "/tmp/repo").pullRequestWebURL)
+        XCTAssertNil(GitRepoLocation.remote(url: "https://github.com/octocat/hello-world.git").pullRequestWebURL)
+
+        let invalidPR = GitRepoLocation.githubPR(
+            remoteURL: "https://github.com/octocat/hello-world.git",
+            host: "github.com",
+            owner: "octocat",
+            repo: "hello-world",
+            number: 0,
+            title: "Invalid"
+        )
+        XCTAssertNil(invalidPR.pullRequestWebURL)
+
+        let invalidSlugPR = GitRepoLocation.githubPR(
+            remoteURL: "https://github.com/octocat/hello-world.git",
+            host: "github.com",
+            owner: "octo/cat",
+            repo: "hello-world",
+            number: 123,
+            title: "Invalid slug"
+        )
+        XCTAssertNil(invalidSlugPR.pullRequestWebURL)
+    }
+
+    func testGitRepoLocationCommitWebURL() {
+        let sha = "abcdef1234567890abcdef1234567890abcdef12"
+
+        let githubPR = GitRepoLocation.githubPR(
+            remoteURL: "https://github.com/octocat/hello-world.git",
+            host: "github.com",
+            owner: "octocat",
+            repo: "hello-world",
+            number: 123,
+            title: "Fix bug"
+        )
+        XCTAssertEqual(
+            githubPR.commitWebURL(forSHA: sha)?.absoluteString,
+            "https://github.com/octocat/hello-world/pull/123/commits/\(sha)"
+        )
+        XCTAssertNil(githubPR.commitWebURL(forSHA: "not-a-sha"))
+        XCTAssertNil(githubPR.commitWebURL(forSHA: "abc"))
+
+        let ghePR = GitRepoLocation.githubPR(
+            remoteURL: "https://git.corp.example/team/app.git",
+            host: "git.corp.example",
+            owner: "team",
+            repo: "app",
+            number: 42,
+            title: "Enterprise PR"
+        )
+        XCTAssertEqual(
+            ghePR.commitWebURL(forSHA: sha)?.absoluteString,
+            "https://git.corp.example/team/app/pull/42/commits/\(sha)"
+        )
+
+        let ghRemote = GitRepoLocation.remote(url: "https://github.com/octocat/hello-world.git")
+        XCTAssertEqual(
+            ghRemote.commitWebURL(forSHA: sha)?.absoluteString,
+            "https://github.com/octocat/hello-world/commit/\(sha)"
+        )
+
+        let ghSSH = GitRepoLocation.remote(url: "git@github.com:octocat/hello-world.git")
+        XCTAssertEqual(
+            ghSSH.commitWebURL(forSHA: sha)?.absoluteString,
+            "https://github.com/octocat/hello-world/commit/\(sha)"
+        )
+
+        let gitlabNested = GitRepoLocation.remote(url: "https://gitlab.com/group/sub/repo.git")
+        XCTAssertEqual(
+            gitlabNested.commitWebURL(forSHA: sha)?.absoluteString,
+            "https://gitlab.com/group/sub/repo/-/commit/\(sha)"
+        )
+
+        XCTAssertNil(GitRepoLocation.local(repoRoot: "/tmp/repo").commitWebURL(forSHA: sha))
+    }
+
+    func testCommitMessageLinkification() {
+        let githubPR = GitRepoLocation.githubPR(
+            remoteURL: "https://github.com/octocat/hello-world.git",
+            host: "github.com",
+            owner: "octocat",
+            repo: "hello-world",
+            number: 123,
+            title: "Fix"
+        )
+
+        let message = """
+        Fixes #42 and see other-org/other-repo#99 (docs: https://example.com/guide#section-1).
+        Updated Main.swift and index.ts; ignore foo#12, #0, #12abc, &#34;, ##55, a/b/c#7, example.com/page#12.
+        """
+        let links = CommitMessageLinkifier.detectLinks(in: message, repoLocation: githubPR)
+        let nsMessage = message as NSString
+        let extracted = links.map { (nsMessage.substring(with: $0.range), $0.url.absoluteString) }
+
+        XCTAssertEqual(extracted.count, 3)
+        XCTAssertEqual(extracted[0].0, "#42")
+        XCTAssertEqual(extracted[0].1, "https://github.com/octocat/hello-world/issues/42")
+        XCTAssertEqual(extracted[1].0, "other-org/other-repo#99")
+        XCTAssertEqual(extracted[1].1, "https://github.com/other-org/other-repo/issues/99")
+        XCTAssertEqual(extracted[2].0, "https://example.com/guide#section-1")
+        XCTAssertEqual(extracted[2].1, "https://example.com/guide#section-1")
+
+        // Local repo: bare #42 should not linkify, but owner/repo#99 and https:// URLs still should
+        let localLinks = CommitMessageLinkifier.detectLinks(
+            in: "Fixes #42, see octocat/hello-world#99 and http://example.org",
+            repoLocation: .local(repoRoot: "/tmp/repo")
+        )
+        XCTAssertEqual(localLinks.map(\.url.absoluteString), [
+            "https://github.com/octocat/hello-world/issues/99",
+            "http://example.org"
+        ])
+
+        // GitHub Enterprise PR: cross-repo refs resolve on the same GHE host
+        let ghePR = GitRepoLocation.githubPR(
+            remoteURL: "https://git.corp.example/team/app.git",
+            host: "git.corp.example",
+            owner: "team",
+            repo: "app",
+            number: 7,
+            title: "GHE"
+        )
+        let gheLinks = CommitMessageLinkifier.detectLinks(in: "See #10 and core/lib#20", repoLocation: ghePR)
+        XCTAssertEqual(gheLinks.map(\.url.absoluteString), [
+            "https://git.corp.example/team/app/issues/10",
+            "https://git.corp.example/core/lib/issues/20"
+        ])
+
+        // GitLab remote: bare #15 and cross-repo group/proj#22 both use /-/issues/<N> on gitlab.com
+        let glRemote = GitRepoLocation.remote(url: "https://gitlab.com/group/sub/repo.git")
+        let glLinks = CommitMessageLinkifier.detectLinks(in: "Closes #15 and other/proj#22", repoLocation: glRemote)
+        XCTAssertEqual(glLinks.map(\.url.absoluteString), [
+            "https://gitlab.com/group/sub/repo/-/issues/15",
+            "https://gitlab.com/other/proj/-/issues/22"
+        ])
+    }
+
     // MARK: - IPC & MCP Server
 
     func testIPCRoundTripWithReviewComments() throws {

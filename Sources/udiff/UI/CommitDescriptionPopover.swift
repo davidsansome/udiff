@@ -6,6 +6,10 @@ import UDiffCore
 
 private struct CommitDescriptionCardView: View {
     let commit: CommitInfo
+    let commitURL: URL?
+    let providerName: String
+    let attributedSubject: AttributedString
+    let attributedBody: AttributedString?
     let scrollableBody: Bool
     let onHoverChange: (Bool) -> Void
 
@@ -14,15 +18,16 @@ private struct CommitDescriptionCardView: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
-            // Metadata header: short hash, author, date
+            // Metadata header: short hash (+ copy button), author, date
             HStack(spacing: 6) {
-                Text(commit.shortHash)
-                    .font(.system(size: 10.5, weight: .semibold, design: .monospaced))
-                    .foregroundStyle(Color.accentColor)
-                    .padding(.horizontal, 5)
-                    .padding(.vertical, 1.5)
-                    .background(Color.accentColor.opacity(0.12), in: RoundedRectangle(cornerRadius: 4, style: .continuous))
-                    .textSelection(.enabled)
+                HStack(spacing: 3) {
+                    CommitHashBadge(
+                        shortHash: commit.shortHash,
+                        url: commitURL,
+                        providerName: providerName
+                    )
+                    CopySHAButton(sha: commit.id)
+                }
 
                 if !commit.author.isEmpty {
                     Text(commit.author)
@@ -42,25 +47,25 @@ private struct CommitDescriptionCardView: View {
                 }
             }
 
-            // Full untruncated subject
-            Text(commit.subject)
+            // Full untruncated subject (with clickable URLs / issue refs)
+            Text(attributedSubject)
                 .font(.system(size: 13, weight: .semibold))
                 .foregroundStyle(.primary)
                 .fixedSize(horizontal: false, vertical: true)
                 .textSelection(.enabled)
 
             // Full commit body (if present)
-            if !commit.body.isEmpty {
+            if let attributedBody {
                 Divider()
                     .opacity(0.6)
 
                 if scrollableBody {
                     ScrollView(.vertical, showsIndicators: true) {
-                        bodyText
+                        bodyText(attributedBody)
                     }
                     .frame(maxHeight: .infinity)
                 } else {
-                    bodyText
+                    bodyText(attributedBody)
                 }
             }
         }
@@ -72,19 +77,126 @@ private struct CommitDescriptionCardView: View {
             RoundedRectangle(cornerRadius: 10, style: .continuous)
                 .strokeBorder(Color.primary.opacity(0.12), lineWidth: 1)
         )
+        .environment(\.openURL, OpenURLAction { url in
+            NSWorkspace.shared.open(url)
+            return .handled
+        })
         .onHover { hovering in
             onHoverChange(hovering)
         }
     }
 
-    private var bodyText: some View {
-        Text(commit.formattedBody)
+    private func bodyText(_ text: AttributedString) -> some View {
+        Text(text)
             .font(.system(size: 12))
             .foregroundStyle(.primary.opacity(0.9))
             .lineSpacing(2.5)
             .fixedSize(horizontal: false, vertical: true)
             .frame(maxWidth: .infinity, alignment: .leading)
             .textSelection(.enabled)
+    }
+
+    static func linkifiedAttributedString(_ text: String, webContext: RepoWebContext?) -> AttributedString {
+        var attributed = AttributedString(text)
+        let links = CommitMessageLinkifier.detectLinks(in: text, webContext: webContext)
+        for item in links {
+            guard let swiftRange = Range(item.range, in: text),
+                  let lower = AttributedString.Index(swiftRange.lowerBound, within: attributed),
+                  let upper = AttributedString.Index(swiftRange.upperBound, within: attributed) else {
+                continue
+            }
+            attributed[lower..<upper].link = item.url
+            attributed[lower..<upper].foregroundColor = .accentColor
+        }
+        return attributed
+    }
+}
+
+private struct CommitHashBadge: View {
+    let shortHash: String
+    let url: URL?
+    let providerName: String
+
+    @State private var isHovered = false
+
+    var body: some View {
+        if let url {
+            Button {
+                NSWorkspace.shared.open(url)
+            } label: {
+                HStack(spacing: 3) {
+                    Text(shortHash)
+                        .underline(isHovered)
+                    Image(systemName: "arrow.up.right")
+                        .font(.system(size: 8.5, weight: .semibold))
+                        .opacity(isHovered ? 1.0 : 0.7)
+                }
+                .font(.system(size: 10.5, weight: .semibold, design: .monospaced))
+                .foregroundStyle(Color.accentColor)
+                .padding(.horizontal, 5)
+                .padding(.vertical, 1.5)
+                .background(
+                    Color.accentColor.opacity(isHovered ? 0.2 : 0.12),
+                    in: RoundedRectangle(cornerRadius: 4, style: .continuous)
+                )
+            }
+            .buttonStyle(.plain)
+            .onHover { hovering in
+                isHovered = hovering
+            }
+            .help("Open commit on \(providerName)")
+            .accessibilityLabel("Open commit \(shortHash) on \(providerName)")
+        } else {
+            Text(shortHash)
+                .font(.system(size: 10.5, weight: .semibold, design: .monospaced))
+                .foregroundStyle(Color.accentColor)
+                .padding(.horizontal, 5)
+                .padding(.vertical, 1.5)
+                .background(Color.accentColor.opacity(0.12), in: RoundedRectangle(cornerRadius: 4, style: .continuous))
+                .textSelection(.enabled)
+        }
+    }
+}
+
+private struct CopySHAButton: View {
+    let sha: String
+
+    @State private var isHovered = false
+    @State private var copied = false
+    @State private var resetTask: Task<Void, Never>?
+
+    var body: some View {
+        Button {
+            NSPasteboard.general.clearContents()
+            NSPasteboard.general.setString(sha, forType: .string)
+            copied = true
+            resetTask?.cancel()
+            resetTask = Task { @MainActor in
+                try? await Task.sleep(for: .milliseconds(1200))
+                guard !Task.isCancelled else { return }
+                copied = false
+            }
+        } label: {
+            Image(systemName: copied ? "checkmark" : "doc.on.doc")
+                .font(.system(size: 9.5, weight: .medium))
+                .foregroundStyle(copied ? Color.green : (isHovered ? Color.primary : Color.secondary))
+                .frame(width: 18, height: 18)
+                .background(
+                    isHovered ? Color.primary.opacity(0.08) : Color.clear,
+                    in: RoundedRectangle(cornerRadius: 4, style: .continuous)
+                )
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .onHover { hovering in
+            isHovered = hovering
+        }
+        .onDisappear {
+            resetTask?.cancel()
+            resetTask = nil
+        }
+        .help(copied ? "Copied!" : "Copy full commit SHA")
+        .accessibilityLabel("Copy full commit SHA")
     }
 }
 
@@ -166,6 +278,7 @@ final class CommitHoverPopupController {
     func hoverChanged(
         anchorID: String,
         commit: CommitInfo,
+        webContext: RepoWebContext?,
         isHovering: Bool,
         anchorView: NSView?
     ) {
@@ -189,7 +302,7 @@ final class CommitHoverPopupController {
                       self.pendingAnchorID == anchorID,
                       let view = anchorView,
                       view.window != nil else { return }
-                self.show(anchorID: anchorID, commit: commit, anchorView: view)
+                self.show(anchorID: anchorID, commit: commit, webContext: webContext, anchorView: view)
             }
         } else {
             if pendingAnchorID == anchorID {
@@ -252,7 +365,7 @@ final class CommitHoverPopupController {
         }
     }
 
-    private func show(anchorID: String, commit: CommitInfo, anchorView: NSView) {
+    private func show(anchorID: String, commit: CommitInfo, webContext: RepoWebContext?, anchorView: NSView) {
         guard let parentWindow = anchorView.window else { return }
 
         hideTask?.cancel()
@@ -266,10 +379,21 @@ final class CommitHoverPopupController {
 
         let width = CommitDescriptionCardView.cardWidth
         let maxHeight = CommitDescriptionCardView.maxCardHeight
+        let commitURL = webContext?.commitURL(forSHA: commit.id)
+        let providerName = webContext?.displayHostName ?? "Browser"
+        let attributedSubject = CommitDescriptionCardView.linkifiedAttributedString(commit.subject, webContext: webContext)
+        let formattedBody = commit.formattedBody
+        let attributedBody: AttributedString? = formattedBody.isEmpty
+            ? nil
+            : CommitDescriptionCardView.linkifiedAttributedString(formattedBody, webContext: webContext)
 
         // Measure natural height with an explicit width constraint before turning off NSHostingView sizing
         let unclippedView = CommitDescriptionCardView(
             commit: commit,
+            commitURL: commitURL,
+            providerName: providerName,
+            attributedSubject: attributedSubject,
+            attributedBody: attributedBody,
             scrollableBody: false,
             onHoverChange: { [weak self] hovering in
                 self?.panelHoverChanged(hovering)
@@ -283,6 +407,10 @@ final class CommitHoverPopupController {
         let finalView = needsScroll
             ? CommitDescriptionCardView(
                 commit: commit,
+                commitURL: commitURL,
+                providerName: providerName,
+                attributedSubject: attributedSubject,
+                attributedBody: attributedBody,
                 scrollableBody: true,
                 onHoverChange: { [weak self] hovering in
                     self?.panelHoverChanged(hovering)
@@ -378,6 +506,7 @@ private struct HoverAnchorRepresentable: NSViewRepresentable {
 private struct CommitDescriptionHoverModifier: ViewModifier {
     let id: String
     let commit: CommitInfo?
+    let webContext: RepoWebContext?
 
     @State private var anchorBox = WeakNSViewBox()
 
@@ -394,6 +523,7 @@ private struct CommitDescriptionHoverModifier: ViewModifier {
                 CommitHoverPopupController.shared.hoverChanged(
                     anchorID: id,
                     commit: commit,
+                    webContext: webContext,
                     isHovering: hovering,
                     anchorView: anchorBox.view
                 )
@@ -408,7 +538,11 @@ private struct CommitDescriptionHoverModifier: ViewModifier {
 }
 
 extension View {
-    func commitDescriptionHover(id: String, commit: CommitInfo?) -> some View {
-        modifier(CommitDescriptionHoverModifier(id: id, commit: commit))
+    func commitDescriptionHover(
+        id: String,
+        commit: CommitInfo?,
+        webContext: RepoWebContext? = nil
+    ) -> some View {
+        modifier(CommitDescriptionHoverModifier(id: id, commit: commit, webContext: webContext))
     }
 }

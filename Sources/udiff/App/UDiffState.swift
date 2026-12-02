@@ -516,7 +516,8 @@ final class UDiffAppState {
                         repoLocation: previousBranch.repoLocation,
                         branchName: previousBranch.branchName,
                         activeCommitSHA: commitSHA,
-                        commits: previousBranch.commits
+                        commits: previousBranch.commits,
+                        webContext: previousBranch.webContext
                     )
                     loaded = DiffDocument(
                         title: loaded.title,

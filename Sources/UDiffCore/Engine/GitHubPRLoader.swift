@@ -30,7 +30,22 @@ public struct GitHubPRReference: Equatable, Sendable {
     }
 
     public var webURL: String {
-        "https://\(host)/\(owner)/\(repo)/pull/\(number)"
+        url?.absoluteString ?? "https://\(host)/\(owner)/\(repo)/pull/\(number)"
+    }
+
+    public var url: URL? {
+        let normalizedHost = host.lowercased()
+        guard GitHubPRLoader.isValidHost(normalizedHost),
+              GitHubPRLoader.isValidSlugComponent(owner),
+              GitHubPRLoader.isValidSlugComponent(repo),
+              number > 0 else {
+            return nil
+        }
+        var components = URLComponents()
+        components.scheme = "https"
+        components.host = normalizedHost
+        components.path = "/\(owner)/\(repo)/pull/\(number)"
+        return components.url
     }
 }
 
@@ -731,21 +746,21 @@ public enum GitHubPRLoader {
         return (host, owner, repo)
     }
 
-    private static func isValidHost(_ host: String) -> Bool {
+    static func isValidHost(_ host: String) -> Bool {
         guard !host.isEmpty, !host.hasPrefix("-"), host.contains(".") else { return false }
         return host.allSatisfy { ch in
             ch.isASCII && (ch.isLetter || ch.isNumber || ch == "." || ch == "-")
         }
     }
 
-    private static func isValidSlugComponent(_ value: String) -> Bool {
+    static func isValidSlugComponent(_ value: String) -> Bool {
         guard !value.isEmpty, value != ".", value != "..", !value.hasPrefix("-") else { return false }
         return value.allSatisfy { ch in
             ch.isASCII && (ch.isLetter || ch.isNumber || ch == "." || ch == "_" || ch == "-")
         }
     }
 
-    private static func isValidHexSHA(_ value: String) -> Bool {
+    static func isValidHexSHA(_ value: String) -> Bool {
         guard (7...40).contains(value.count) else { return false }
         return value.allSatisfy { ch in
             ch.isASCII && (ch.isNumber || ("a"..."f").contains(ch) || ("A"..."F").contains(ch))

@@ -171,7 +171,8 @@ struct MainWindowView: View {
                 .contentShape(Rectangle())
                 .commitDescriptionHover(
                     id: "header-\(session.id)-\(session.document.activeCommit?.id ?? "")",
-                    commit: session.document.activeCommit
+                    commit: session.document.activeCommit,
+                    webContext: session.document.branchContext?.webContext
                 )
 
                 Divider()
@@ -340,7 +341,13 @@ private struct BranchCommitsPane: View {
                     .font(.system(size: 11, weight: .semibold))
                     .foregroundStyle(.secondary)
                     .lineLimit(1)
-                Spacer()
+                if let prURL = branch.repoLocation.pullRequestWebURL {
+                    ExternalLinkIconButton(
+                        url: prURL,
+                        helpText: "Open \(branch.branchName ?? "PR") on GitHub"
+                    )
+                }
+                Spacer(minLength: 4)
                 Text("\(branch.commits.count)")
                     .font(.system(size: 10, design: .monospaced))
                     .foregroundStyle(.tertiary)
@@ -367,10 +374,54 @@ private struct BranchCommitsPane: View {
                             )
                             .id(commit.id)
                             .contentShape(Rectangle())
-                            .commitDescriptionHover(id: "commit-row-\(commit.id)", commit: commit)
+                            .commitDescriptionHover(
+                                id: "commit-row-\(commit.id)",
+                                commit: commit,
+                                webContext: branch.webContext
+                            )
                             .onTapGesture {
                                 CommitHoverPopupController.shared.dismiss()
                                 onSelectCommit(commit.id)
+                            }
+                            .contextMenu {
+                                if let webContext = branch.webContext,
+                                   let commitURL = webContext.commitURL(forSHA: commit.id) {
+                                    Button {
+                                        CommitHoverPopupController.shared.dismiss()
+                                        NSWorkspace.shared.open(commitURL)
+                                    } label: {
+                                        Label(
+                                            "Open Commit on \(webContext.displayHostName)",
+                                            systemImage: "arrow.up.right.square"
+                                        )
+                                    }
+
+                                    Button {
+                                        CommitHoverPopupController.shared.dismiss()
+                                        NSPasteboard.general.clearContents()
+                                        NSPasteboard.general.setString(commitURL.absoluteString, forType: .string)
+                                    } label: {
+                                        Label("Copy Commit Link", systemImage: "link")
+                                    }
+
+                                    Divider()
+                                }
+
+                                Button {
+                                    CommitHoverPopupController.shared.dismiss()
+                                    NSPasteboard.general.clearContents()
+                                    NSPasteboard.general.setString(commit.id, forType: .string)
+                                } label: {
+                                    Label("Copy Full SHA", systemImage: "doc.on.doc")
+                                }
+
+                                Button {
+                                    CommitHoverPopupController.shared.dismiss()
+                                    NSPasteboard.general.clearContents()
+                                    NSPasteboard.general.setString(commit.shortHash, forType: .string)
+                                } label: {
+                                    Label("Copy Short SHA (\(commit.shortHash))", systemImage: "doc.on.doc")
+                                }
                             }
                         }
                     }
@@ -382,6 +433,31 @@ private struct BranchCommitsPane: View {
                 }
             }
         }
+    }
+}
+
+private struct ExternalLinkIconButton: View {
+    let url: URL
+    let helpText: String
+
+    @State private var isHovered = false
+
+    var body: some View {
+        Button {
+            NSWorkspace.shared.open(url)
+        } label: {
+            Image(systemName: "arrow.up.right.square")
+                .font(.system(size: 10.5, weight: .medium))
+                .foregroundStyle(isHovered ? Color.primary : Color.secondary)
+                .padding(2)
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .onHover { hovering in
+            isHovered = hovering
+        }
+        .help(helpText)
+        .accessibilityLabel(helpText)
     }
 }
 
