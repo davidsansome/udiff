@@ -12,6 +12,7 @@ enum FlatDiffRow {
     case codeRow(file: FileDiff, row: SideBySideRow)
     case divider(file: FileDiff, divider: CollapsedDivider)
     case commentCard(file: FileDiff, comment: ReviewComment)
+    case commentEditor(file: FileDiff, comment: ReviewComment)
     case commentComposer(file: FileDiff, target: CommentTarget)
     case fileCardFooter
     case fileSpacer
@@ -19,6 +20,7 @@ enum FlatDiffRow {
 
 private let kCardHorizontalInset: CGFloat = 10.0
 private let kCardCornerRadius: CGFloat = 8.0
+private let kCommentFormRowHeight: CGFloat = 148.0
 
 // MARK: - SwiftUI Bridge for Native AppKit NSTableView
 
@@ -291,8 +293,13 @@ struct NativeDiffTableView: NSViewRepresentable {
                                     let matches = (c.side == .old && sbsRow.oldLineNumber == c.lineNumber)
                                         || (c.side == .new && sbsRow.newLineNumber == c.lineNumber)
                                     if matches {
-                                        rows.append(.commentCard(file: file, comment: c))
-                                        currentY += estimatedCommentHeight(c.body)
+                                        if session.editingCommentID == c.id {
+                                            rows.append(.commentEditor(file: file, comment: c))
+                                            currentY += kCommentFormRowHeight
+                                        } else {
+                                            rows.append(.commentCard(file: file, comment: c))
+                                            currentY += estimatedCommentHeight(c.body)
+                                        }
                                     }
                                 }
                             }
@@ -302,7 +309,7 @@ struct NativeDiffTableView: NSViewRepresentable {
                                     || (target.side == .new && sbsRow.newLineNumber == target.lineNumber)
                                 if matches {
                                     rows.append(.commentComposer(file: file, target: target))
-                                    currentY += 148
+                                    currentY += kCommentFormRowHeight
                                 }
                             }
 
@@ -399,7 +406,8 @@ struct NativeDiffTableView: NSViewRepresentable {
             case .codeRow: return ceil(fontSize * 1.55)
             case .divider: return 30
             case .commentCard(_, let c): return estimatedCommentHeight(c.body)
-            case .commentComposer: return 148
+            case .commentEditor: return kCommentFormRowHeight
+            case .commentComposer: return kCommentFormRowHeight
             case .fileCardFooter: return 8
             case .fileSpacer: return 14
             }
@@ -485,9 +493,22 @@ struct NativeDiffTableView: NSViewRepresentable {
                 return makePlaceholderCell(tableView: tableView, text: "No line edits (file renamed or mode changed).")
 
             case .commentCard(_, let comment):
-                let host = NSHostingView(rootView: InlineCommentCardView(comment: comment) { [weak self] in
-                    self?.session.deleteComment(id: comment.id)
-                })
+                let host = NSHostingView(rootView: InlineCommentCardView(
+                    comment: comment,
+                    onEdit: { [weak self] in
+                        self?.session.beginEditingComment(id: comment.id)
+                    },
+                    onDelete: { [weak self] in
+                        self?.session.deleteComment(id: comment.id)
+                    }
+                ))
+                return host
+
+            case .commentEditor(_, let comment):
+                let host = NSHostingView(rootView: InlineCommentEditorView(
+                    comment: comment,
+                    session: session
+                ))
                 return host
 
             case .commentComposer(_, let target):
@@ -1165,6 +1186,7 @@ private struct TableDividerButton: View {
 
 private struct InlineCommentCardView: View {
     let comment: ReviewComment
+    let onEdit: () -> Void
     let onDelete: () -> Void
 
     var body: some View {
@@ -1175,11 +1197,19 @@ private struct InlineCommentCardView: View {
                 .padding(.top, 2)
 
             VStack(alignment: .leading, spacing: 3) {
-                HStack(spacing: 6) {
+                HStack(spacing: 8) {
                     Text("\(comment.side == .old ? "Old" : "New") line \(comment.lineNumber)")
                         .font(.system(size: 11, weight: .semibold, design: .monospaced))
                         .foregroundStyle(.secondary)
                     Spacer()
+                    Button(action: onEdit) {
+                        Image(systemName: "pencil")
+                            .font(.system(size: 11))
+                            .foregroundStyle(.secondary)
+                    }
+                    .buttonStyle(.borderless)
+                    .help("Edit comment")
+
                     Button(role: .destructive, action: onDelete) {
                         Image(systemName: "trash")
                             .font(.system(size: 11))
@@ -1204,14 +1234,19 @@ private struct InlineCommentCardView: View {
     }
 }
 
-private struct InlineCommentComposerView: View {
-    let target: CommentTarget
-    @Bindable var session: DiffSession
+private struct InlineCommentFormView: View {
+    let headerText: String
+    let saveButtonTitle: String
+    @Binding var text: String
+    let onCancel: () -> Void
+    let onSave: () -> Void
+
+    @FocusState private var isEditorFocused: Bool
 
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
             HStack {
-                Text("Add review comment on \(target.side == .old ? "old" : "new") line \(target.lineNumber)")
+                Text(headerText)
                     .font(.system(size: 11.5, weight: .semibold))
                     .foregroundStyle(.secondary)
                 Spacer()
@@ -1220,7 +1255,8 @@ private struct InlineCommentComposerView: View {
                     .foregroundStyle(.tertiary)
             }
 
-            TextEditor(text: $session.commentDraftText)
+            TextEditor(text: $text)
+                .focused($isEditorFocused)
                 .font(.system(size: 12))
                 .frame(minHeight: 54, maxHeight: 80)
                 .scrollContentBackground(.hidden)
@@ -1233,11 +1269,11 @@ private struct InlineCommentComposerView: View {
 
             HStack {
                 Spacer()
-                Button("Cancel") { session.cancelDraftComment() }
+                Button("Cancel", action: onCancel)
                     .keyboardShortcut(.escape, modifiers: [])
-                Button("Add Comment") { session.saveDraftComment() }
+                Button(saveButtonTitle, action: onSave)
                     .buttonStyle(.borderedProminent)
-                    .disabled(session.commentDraftText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                    .disabled(text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
                     .keyboardShortcut(.return, modifiers: .command)
             }
         }
@@ -1249,5 +1285,38 @@ private struct InlineCommentComposerView: View {
         )
         .padding(.horizontal, 16)
         .padding(.vertical, 4)
+        .onAppear {
+            isEditorFocused = true
+        }
+    }
+}
+
+private struct InlineCommentComposerView: View {
+    let target: CommentTarget
+    @Bindable var session: DiffSession
+
+    var body: some View {
+        InlineCommentFormView(
+            headerText: "Add review comment on \(target.side == .old ? "old" : "new") line \(target.lineNumber)",
+            saveButtonTitle: "Add Comment",
+            text: $session.commentDraftText,
+            onCancel: { session.cancelDraftComment() },
+            onSave: { session.saveDraftComment() }
+        )
+    }
+}
+
+private struct InlineCommentEditorView: View {
+    let comment: ReviewComment
+    @Bindable var session: DiffSession
+
+    var body: some View {
+        InlineCommentFormView(
+            headerText: "Edit review comment on \(comment.side == .old ? "old" : "new") line \(comment.lineNumber)",
+            saveButtonTitle: "Save",
+            text: $session.editingCommentDraftText,
+            onCancel: { session.cancelEditingComment() },
+            onSave: { session.saveEditedComment() }
+        )
     }
 }

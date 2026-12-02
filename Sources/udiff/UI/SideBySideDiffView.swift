@@ -299,8 +299,20 @@ private struct DiffRowView: View {
             if !rowComments.isEmpty {
                 VStack(alignment: .leading, spacing: 6) {
                     ForEach(rowComments) { comment in
-                        InlineCommentCard(comment: comment) {
-                            session.deleteComment(id: comment.id)
+                        if session.editingCommentID == comment.id {
+                            InlineCommentComposer(
+                                headerText: "Edit review comment on \(comment.side == .old ? "old" : "new") line \(comment.lineNumber)",
+                                saveButtonTitle: "Save",
+                                draftText: $session.editingCommentDraftText,
+                                onSave: { session.saveEditedComment() },
+                                onCancel: { session.cancelEditingComment() }
+                            )
+                        } else {
+                            InlineCommentCard(
+                                comment: comment,
+                                onEdit: { session.beginEditingComment(id: comment.id) },
+                                onDelete: { session.deleteComment(id: comment.id) }
+                            )
                         }
                     }
                 }
@@ -312,7 +324,8 @@ private struct DiffRowView: View {
             // Active inline comment composer
             if isDraftingOnThisRow, let target = session.activeCommentTarget {
                 InlineCommentComposer(
-                    target: target,
+                    headerText: "Add review comment on \(target.side == .old ? "old" : "new") line \(target.lineNumber)",
+                    saveButtonTitle: "Add Comment",
                     draftText: $session.commentDraftText,
                     onSave: { session.saveDraftComment() },
                     onCancel: { session.cancelDraftComment() }
@@ -563,6 +576,7 @@ private struct DividerActionButton: View {
 
 private struct InlineCommentCard: View {
     let comment: ReviewComment
+    let onEdit: () -> Void
     let onDelete: () -> Void
 
     var body: some View {
@@ -573,11 +587,19 @@ private struct InlineCommentCard: View {
                 .padding(.top, 2)
 
             VStack(alignment: .leading, spacing: 3) {
-                HStack(spacing: 6) {
+                HStack(spacing: 8) {
                     Text("\(comment.side == .old ? "Old" : "New") line \(comment.lineNumber)")
                         .font(.system(size: 11, weight: .semibold, design: .monospaced))
                         .foregroundStyle(.secondary)
                     Spacer()
+                    Button(action: onEdit) {
+                        Image(systemName: "pencil")
+                            .font(.system(size: 11))
+                            .foregroundStyle(.secondary)
+                    }
+                    .buttonStyle(.borderless)
+                    .help("Edit comment")
+
                     Button(role: .destructive, action: onDelete) {
                         Image(systemName: "trash")
                             .font(.system(size: 11))
@@ -601,7 +623,8 @@ private struct InlineCommentCard: View {
 }
 
 private struct InlineCommentComposer: View {
-    let target: CommentTarget
+    let headerText: String
+    let saveButtonTitle: String
     @Binding var draftText: String
     let onSave: () -> Void
     let onCancel: () -> Void
@@ -609,7 +632,7 @@ private struct InlineCommentComposer: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
             HStack {
-                Text("Add review comment on \(target.side == .old ? "old" : "new") line \(target.lineNumber)")
+                Text(headerText)
                     .font(.system(size: 11.5, weight: .semibold))
                     .foregroundStyle(.secondary)
                 Spacer()
@@ -633,7 +656,7 @@ private struct InlineCommentComposer: View {
                 Spacer()
                 Button("Cancel", action: onCancel)
                     .keyboardShortcut(.escape, modifiers: [])
-                Button("Add Comment", action: onSave)
+                Button(saveButtonTitle, action: onSave)
                     .buttonStyle(.borderedProminent)
                     .disabled(draftText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
                     .keyboardShortcut(.return, modifiers: .command)

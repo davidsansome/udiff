@@ -26,6 +26,8 @@ final class DiffSession: Identifiable {
     var comments: [ReviewComment] = []
     var activeCommentTarget: CommentTarget?
     var commentDraftText: String = ""
+    var editingCommentID: UUID?
+    var editingCommentDraftText: String = ""
     var highlightCache: [String: FileHighlightCache] = [:]
     var documentRevision: Int = 0
     var highlightRevision: Int = 0
@@ -58,6 +60,8 @@ final class DiffSession: Identifiable {
         self.displayItemsCache = [:]
         self.activeCommentTarget = nil
         self.commentDraftText = ""
+        self.editingCommentID = nil
+        self.editingCommentDraftText = ""
         self.highlightCache = [:]
         self.inFlightHighlightIDs = []
         self.documentRevision += 1
@@ -275,6 +279,8 @@ final class DiffSession: Identifiable {
     // MARK: - Inline Review Comments
 
     func beginComment(file: FileDiff, side: DiffSide, lineNumber: Int, codeSnippet: String) {
+        editingCommentID = nil
+        editingCommentDraftText = ""
         activeCommentTarget = CommentTarget(
             filePath: file.commentFilePath,
             side: side,
@@ -309,8 +315,42 @@ final class DiffSession: Identifiable {
         commentRevision += 1
     }
 
+    func beginEditingComment(id: UUID) {
+        guard let comment = comments.first(where: { $0.id == id }) else { return }
+        activeCommentTarget = nil
+        commentDraftText = ""
+        editingCommentID = id
+        editingCommentDraftText = comment.body
+        commentRevision += 1
+    }
+
+    func saveEditedComment() {
+        guard let id = editingCommentID,
+              let index = comments.firstIndex(where: { $0.id == id }) else {
+            cancelEditingComment()
+            return
+        }
+        let trimmed = editingCommentDraftText.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+
+        comments[index].body = trimmed
+        editingCommentID = nil
+        editingCommentDraftText = ""
+        commentRevision += 1
+    }
+
+    func cancelEditingComment() {
+        editingCommentID = nil
+        editingCommentDraftText = ""
+        commentRevision += 1
+    }
+
     func deleteComment(id: UUID) {
         comments.removeAll { $0.id == id }
+        if editingCommentID == id {
+            editingCommentID = nil
+            editingCommentDraftText = ""
+        }
         commentRevision += 1
     }
 
@@ -339,6 +379,9 @@ final class DiffSession: Identifiable {
 
     func finishReview(status: String) {
         guard !hasSubmitted else { return }
+        if status == "submitted", editingCommentID != nil {
+            saveEditedComment()
+        }
         hasSubmitted = true
         let result = buildReviewResult(status: status)
         completionHandler?(IPCResponse(ok: true, review: result))
