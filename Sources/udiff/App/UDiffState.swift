@@ -42,6 +42,8 @@ final class DiffSession: Identifiable {
     @ObservationIgnored private var commitCacheTotalLines: Int = 0
     @ObservationIgnored private var previousActiveCommitSHA: String?
     @ObservationIgnored var commitSelectionGeneration: Int = 0
+    @ObservationIgnored var appliedCommitsPaneLoadKey: String?
+    @ObservationIgnored var savedSidebarSplitTopHeight: CGFloat?
     @ObservationIgnored private let activeDocRevisionCounter = LockedInt(0)
     @ObservationIgnored private let preloadGeneration = LockedInt(0)
     @ObservationIgnored private let preloadQueue = DispatchQueue(label: "udiff.commit.preload", qos: .utility)

@@ -415,11 +415,18 @@ public enum GitRepoLocation: Codable, Sendable, Equatable {
 }
 
 public struct BranchCommitContext: Sendable {
+    /// Commits pane expands to its maximum height on load when more than this many commits are displayed.
+    public static let expandedPaneCommitThreshold = 4
+
     public let repoLocation: GitRepoLocation
     public let webContext: RepoWebContext?
     public let branchName: String?
     public let activeCommitSHA: String
     public let commits: [CommitInfo]
+
+    public var shouldExpandCommitsPaneOnLoad: Bool {
+        commits.count > Self.expandedPaneCommitThreshold
+    }
 
     public init(
         repoLocation: GitRepoLocation,

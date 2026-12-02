@@ -4,6 +4,9 @@ import UniformTypeIdentifiers
 import UDiffCore
 
 struct MainWindowView: View {
+    private static let sidebarFilesMinHeight: CGFloat = 140
+    private static let sidebarCommitsMinHeight: CGFloat = 160
+
     @Bindable var state: UDiffAppState
     @State private var showSettingsPopover = false
     @State private var copiedBanner = false
@@ -180,7 +183,7 @@ struct MainWindowView: View {
                 if let branch = session.document.branchContext, !branch.commits.isEmpty {
                     VSplitView {
                         filesSidebarList(session: session)
-                            .frame(minHeight: 140)
+                            .frame(minHeight: Self.sidebarFilesMinHeight)
 
                         BranchCommitsPane(
                             branch: branch,
@@ -189,7 +192,15 @@ struct MainWindowView: View {
                                 state.selectCommit(in: session, commitSHA: sha)
                             }
                         )
-                        .frame(minHeight: 160)
+                        .frame(minHeight: Self.sidebarCommitsMinHeight)
+                        .background(
+                            CommitsPaneSplitAdjuster(
+                                session: session,
+                                loadKey: commitsPaneLoadKey(branch: branch),
+                                shouldExpand: branch.shouldExpandCommitsPaneOnLoad,
+                                minTopHeight: Self.sidebarFilesMinHeight
+                            )
+                        )
                     }
                 } else {
                     filesSidebarList(session: session)
@@ -216,6 +227,13 @@ struct MainWindowView: View {
                 )
             }
         }
+    }
+
+    /// Identifies a loaded commit list independently of `activeCommitSHA` so clicking commits
+    /// within the same PR/range does not re-trigger initial auto-expansion, while loading a
+    /// different commit range does.
+    private func commitsPaneLoadKey(branch: BranchCommitContext) -> String {
+        "\(branch.commits.count):\(branch.commits.first?.id ?? ""):\(branch.commits.last?.id ?? "")"
     }
 
     private func filesSidebarList(session: DiffSession) -> some View {
@@ -326,6 +344,189 @@ struct MainWindowView: View {
 }
 
 // MARK: - Linear Branch Commits Sidebar Pane
+
+/// Adjusts the enclosing `VSplitView`'s divider on initial load of a PR/commit range
+/// so that when more than 4 commits are displayed, the commits pane expands to its
+/// maximum height (placing the files list at its minimum height), while preserving
+/// user-dragged divider positions per session across commit selections and tab switches.
+private struct CommitsPaneSplitAdjuster: NSViewRepresentable {
+    let session: DiffSession
+    let loadKey: String
+    let shouldExpand: Bool
+    let minTopHeight: CGFloat
+
+    func makeNSView(context: Context) -> CommitsPaneSplitAnchorView {
+        let view = CommitsPaneSplitAnchorView()
+        view.configure(
+            session: session,
+            loadKey: loadKey,
+            shouldExpand: shouldExpand,
+            minTopHeight: minTopHeight
+        )
+        return view
+    }
+
+    func updateNSView(_ nsView: CommitsPaneSplitAnchorView, context: Context) {
+        nsView.configure(
+            session: session,
+            loadKey: loadKey,
+            shouldExpand: shouldExpand,
+            minTopHeight: minTopHeight
+        )
+    }
+}
+
+private final class CommitsPaneSplitAnchorView: NSView {
+    private weak var activeSession: DiffSession?
+    private weak var observedSplitView: NSSplitView?
+    private var shouldExpand = false
+    private var minTopHeight: CGFloat = 140
+    private var lastSyncedSessionID: String?
+    private var hasAppliedAnySession = false
+    private var pendingApply: (sessionID: String, loadKey: String)?
+    private var isApplyScheduled = false
+    private var isApplyingProgrammatically = false
+    private var lastKnownSplitHeight: CGFloat = 0
+
+    deinit {
+        NotificationCenter.default.removeObserver(self)
+    }
+
+    override func hitTest(_ point: NSPoint) -> NSView? {
+        nil
+    }
+
+    func configure(session: DiffSession, loadKey: String, shouldExpand: Bool, minTopHeight: CGFloat) {
+        self.activeSession = session
+        self.minTopHeight = minTopHeight
+        self.shouldExpand = shouldExpand
+
+        let isNewLoadForSession = session.appliedCommitsPaneLoadKey != loadKey
+        let didSwitchSession = lastSyncedSessionID != session.id
+        guard isNewLoadForSession || didSwitchSession else {
+            pendingApply = nil
+            return
+        }
+
+        pendingApply = (sessionID: session.id, loadKey: loadKey)
+        scheduleApply()
+    }
+
+    override func viewDidMoveToWindow() {
+        super.viewDidMoveToWindow()
+        if pendingApply != nil {
+            scheduleApply()
+        }
+    }
+
+    override func layout() {
+        super.layout()
+        if pendingApply != nil {
+            scheduleApply()
+        }
+    }
+
+    private func scheduleApply() {
+        guard !isApplyScheduled else { return }
+        isApplyScheduled = true
+        DispatchQueue.main.async { [weak self] in
+            guard let self else { return }
+            self.isApplyScheduled = false
+            self.applyIfReady()
+        }
+    }
+
+    private func applyIfReady() {
+        guard let session = activeSession,
+              let pending = pendingApply,
+              pending.sessionID == session.id else {
+            return
+        }
+        guard window != nil,
+              let splitView = enclosingVerticalStackSplitView(),
+              splitView.bounds.height > 0,
+              splitView.arrangedSubviews.count >= 2 else {
+            return
+        }
+
+        let key = pending.loadKey
+        observeSplitViewIfNeeded(splitView)
+        lastKnownSplitHeight = splitView.bounds.height
+        pendingApply = nil
+        lastSyncedSessionID = session.id
+
+        let isNewLoadForSession = session.appliedCommitsPaneLoadKey != key
+        isApplyingProgrammatically = true
+        defer { isApplyingProgrammatically = false }
+
+        if isNewLoadForSession {
+            session.appliedCommitsPaneLoadKey = key
+            if shouldExpand {
+                splitView.setPosition(minTopHeight, ofDividerAt: 0)
+                splitView.layoutSubtreeIfNeeded()
+                session.savedSidebarSplitTopHeight = splitView.arrangedSubviews[0].frame.height
+            } else if hasAppliedAnySession {
+                // Reset to a balanced split so a <=4-commit session doesn't inherit
+                // a previously viewed session's expanded commits pane height.
+                let defaultTop = max(minTopHeight, (splitView.bounds.height - splitView.dividerThickness) / 2)
+                splitView.setPosition(defaultTop, ofDividerAt: 0)
+                splitView.layoutSubtreeIfNeeded()
+                session.savedSidebarSplitTopHeight = splitView.arrangedSubviews[0].frame.height
+            } else {
+                session.savedSidebarSplitTopHeight = splitView.arrangedSubviews[0].frame.height
+            }
+        } else if let savedTop = session.savedSidebarSplitTopHeight {
+            splitView.setPosition(savedTop, ofDividerAt: 0)
+            splitView.layoutSubtreeIfNeeded()
+        }
+        hasAppliedAnySession = true
+    }
+
+    private func observeSplitViewIfNeeded(_ splitView: NSSplitView) {
+        guard observedSplitView !== splitView else { return }
+        if let old = observedSplitView {
+            NotificationCenter.default.removeObserver(
+                self,
+                name: NSSplitView.didResizeSubviewsNotification,
+                object: old
+            )
+        }
+        observedSplitView = splitView
+        NotificationCenter.default.addObserver(
+            self,
+            selector: #selector(handleSplitViewDidResize(_:)),
+            name: NSSplitView.didResizeSubviewsNotification,
+            object: splitView
+        )
+    }
+
+    @objc private func handleSplitViewDidResize(_ notification: Notification) {
+        guard !isApplyingProgrammatically,
+              pendingApply == nil,
+              let splitView = notification.object as? NSSplitView,
+              splitView.arrangedSubviews.count >= 2 else {
+            return
+        }
+        let currentHeight = splitView.bounds.height
+        // Only record divider drags (when total split height is unchanged), not window resizes.
+        if abs(currentHeight - lastKnownSplitHeight) < 0.5 {
+            activeSession?.savedSidebarSplitTopHeight = splitView.arrangedSubviews[0].frame.height
+        } else {
+            lastKnownSplitHeight = currentHeight
+        }
+    }
+
+    private func enclosingVerticalStackSplitView() -> NSSplitView? {
+        var current = superview
+        while let view = current {
+            if let splitView = view as? NSSplitView, !splitView.isVertical {
+                return splitView
+            }
+            current = view.superview
+        }
+        return nil
+    }
+}
 
 private struct BranchCommitsPane: View {
     let branch: BranchCommitContext

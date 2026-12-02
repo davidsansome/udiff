@@ -1334,4 +1334,31 @@ final class UDiffCoreTests: XCTestCase {
         )
         XCTAssertEqual(singleCtx.adjacentCommitSHAs(radius: 3), [])
     }
+
+    func testShouldExpandCommitsPaneOnLoadThreshold() {
+        func makeContext(commitCount: Int) -> BranchCommitContext {
+            let commits = (0..<commitCount).map { i in
+                CommitInfo(
+                    id: "sha-\(i)",
+                    shortHash: "s\(i)",
+                    subject: "Commit \(i)",
+                    author: "Author",
+                    date: "2026-01-01"
+                )
+            }
+            return BranchCommitContext(
+                repoLocation: .local(repoRoot: "/tmp/repo"),
+                branchName: "main",
+                activeCommitSHA: commits.first?.id ?? "",
+                commits: commits
+            )
+        }
+
+        XCTAssertEqual(BranchCommitContext.expandedPaneCommitThreshold, 4)
+        XCTAssertFalse(makeContext(commitCount: 0).shouldExpandCommitsPaneOnLoad)
+        XCTAssertFalse(makeContext(commitCount: 1).shouldExpandCommitsPaneOnLoad)
+        XCTAssertFalse(makeContext(commitCount: 4).shouldExpandCommitsPaneOnLoad)
+        XCTAssertTrue(makeContext(commitCount: 5).shouldExpandCommitsPaneOnLoad)
+        XCTAssertTrue(makeContext(commitCount: 12).shouldExpandCommitsPaneOnLoad)
+    }
 }
