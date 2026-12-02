@@ -632,7 +632,30 @@ public enum GitHubPRLoader {
         )
     }
 
+    private final class GHExecutableCache: @unchecked Sendable {
+        let lock = NSLock()
+        var cachedURL: URL?
+    }
+    private static let ghExecutableCache = GHExecutableCache()
+
     public static func resolveGHExecutable() -> URL? {
+        ghExecutableCache.lock.lock()
+        if let cached = ghExecutableCache.cachedURL {
+            ghExecutableCache.lock.unlock()
+            return cached
+        }
+        ghExecutableCache.lock.unlock()
+
+        if let resolved = resolveGHExecutableUncached() {
+            ghExecutableCache.lock.lock()
+            ghExecutableCache.cachedURL = resolved
+            ghExecutableCache.lock.unlock()
+            return resolved
+        }
+        return nil
+    }
+
+    private static func resolveGHExecutableUncached() -> URL? {
         var candidates: [String] = []
         if let pathEnv = ProcessInfo.processInfo.environment["PATH"] {
             for dir in pathEnv.split(separator: ":") {

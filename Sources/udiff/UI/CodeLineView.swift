@@ -83,6 +83,8 @@ enum FontMetricsCache {
     struct Metrics {
         let font: NSFont
         let gutterFont: NSFont
+        let gutterAttrs: [NSAttributedString.Key: Any]
+        let baseCodeAttrs: [NSAttributedString.Key: Any]
         let advance: CGFloat
         let lineHeight: CGFloat
         let baselineOffset: CGFloat
@@ -94,6 +96,14 @@ enum FontMetricsCache {
         if let hit = cache[fontSize] { return hit }
         let font = NSFont.monospacedSystemFont(ofSize: fontSize, weight: .regular)
         let gutterFont = NSFont.monospacedSystemFont(ofSize: max(9, fontSize - 1.5), weight: .regular)
+        let gutterAttrs: [NSAttributedString.Key: Any] = [
+            .font: gutterFont,
+            .foregroundColor: NSColor.tertiaryLabelColor
+        ]
+        let baseCodeAttrs: [NSAttributedString.Key: Any] = [
+            .font: font,
+            .foregroundColor: UDiffTheme.codeText
+        ]
         let advance = ("M" as NSString).size(withAttributes: [.font: font]).width
         let lineHeight = ceil(fontSize * 1.55)
         let ascent = CTFontGetAscent(font as CTFont)
@@ -104,6 +114,8 @@ enum FontMetricsCache {
         let entry = Metrics(
             font: font,
             gutterFont: gutterFont,
+            gutterAttrs: gutterAttrs,
+            baseCodeAttrs: baseCodeAttrs,
             advance: advance,
             lineHeight: lineHeight,
             baselineOffset: baselineOffset

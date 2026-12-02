@@ -61,15 +61,16 @@ public struct ParsedFilePatch: Equatable, Sendable {
 }
 
 public enum UnifiedDiffParser {
-    private static let hunkHeaderRegex = try! NSRegularExpression(
-        pattern: #"^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@ ?(.*)$"#
-    )
-
     public static func parse(_ diffText: String) -> [ParsedFilePatch] {
-        let normalized = diffText
-            .replacingOccurrences(of: "\r\n", with: "\n")
-            .replacingOccurrences(of: "\r", with: "\n")
-        let lines = normalized.components(separatedBy: "\n")
+        let normalized: String
+        if diffText.utf8.contains(0x0D) {
+            normalized = diffText
+                .replacingOccurrences(of: "\r\n", with: "\n")
+                .replacingOccurrences(of: "\r", with: "\n")
+        } else {
+            normalized = diffText
+        }
+        let lines = normalized.split(separator: "\n", omittingEmptySubsequences: false).map(String.init)
 
         var results: [ParsedFilePatch] = []
         var i = 0
@@ -214,33 +215,77 @@ public enum UnifiedDiffParser {
         return (ParsedFilePatch(oldPath: oldPath, newPath: newPath, status: status, hunks: hunks), i)
     }
 
-    private static func parseHunk(lines: [String], start: Int) -> (ParsedHunk?, Int) {
-        let header = lines[start]
-        let nsHeader = header as NSString
-        let fullRange = NSRange(location: 0, length: nsHeader.length)
-        guard let match = hunkHeaderRegex.firstMatch(in: header, range: fullRange) else {
-            return (nil, start + 1)
+    /// Fast zero-regex parser for unified diff hunk headers:
+    /// `@@ -oldStart[,oldCount] +newStart[,newCount] @@[ context]`
+    private static func parseHunkHeader(_ header: String) -> (oldStart: Int, oldCount: Int, newStart: Int, newCount: Int, context: String)? {
+        guard header.hasPrefix("@@ -") else { return nil }
+        var idx = header.index(header.startIndex, offsetBy: 4)
+        let end = header.endIndex
+
+        func parseInt() -> Int? {
+            let start = idx
+            var value = 0
+            while idx < end {
+                let ch = header[idx]
+                guard let ascii = ch.asciiValue, ascii >= 48 && ascii <= 57 else { break }
+                let (mul, overflow1) = value.multipliedReportingOverflow(by: 10)
+                let (sum, overflow2) = mul.addingReportingOverflow(Int(ascii - 48))
+                if overflow1 || overflow2 { return nil }
+                value = sum
+                idx = header.index(after: idx)
+            }
+            return idx > start ? value : nil
         }
 
-        let oldStart = Int(nsHeader.substring(with: match.range(at: 1))) ?? 1
+        guard let oldStart = parseInt() else { return nil }
         let oldCount: Int
-        if match.range(at: 2).location != NSNotFound {
-            oldCount = Int(nsHeader.substring(with: match.range(at: 2))) ?? 1
+        if idx < end && header[idx] == "," {
+            idx = header.index(after: idx)
+            guard let count = parseInt() else { return nil }
+            oldCount = count
         } else {
             oldCount = 1
         }
-        let newStart = Int(nsHeader.substring(with: match.range(at: 3))) ?? 1
+
+        guard idx < end && header[idx] == " " else { return nil }
+        idx = header.index(after: idx)
+        guard idx < end && header[idx] == "+" else { return nil }
+        idx = header.index(after: idx)
+
+        guard let newStart = parseInt() else { return nil }
         let newCount: Int
-        if match.range(at: 4).location != NSNotFound {
-            newCount = Int(nsHeader.substring(with: match.range(at: 4))) ?? 1
+        if idx < end && header[idx] == "," {
+            idx = header.index(after: idx)
+            guard let count = parseInt() else { return nil }
+            newCount = count
         } else {
             newCount = 1
         }
-        let contextText = match.range(at: 5).location != NSNotFound
-            ? nsHeader.substring(with: match.range(at: 5))
-            : ""
+
+        guard header[idx...].hasPrefix(" @@") else { return nil }
+        idx = header.index(idx, offsetBy: 3)
+        if idx < end && header[idx] == " " {
+            idx = header.index(after: idx)
+        }
+        let contextText = idx < end ? String(header[idx...]) : ""
+        return (oldStart, oldCount, newStart, newCount, contextText)
+    }
+
+    private static func parseHunk(lines: [String], start: Int) -> (ParsedHunk?, Int) {
+        let header = lines[start]
+        guard let parsed = parseHunkHeader(header) else {
+            return (nil, start + 1)
+        }
+
+        let oldStart = parsed.oldStart
+        let oldCount = parsed.oldCount
+        let newStart = parsed.newStart
+        let newCount = parsed.newCount
+        let contextText = parsed.context
 
         var hunkLines: [ParsedPatchLine] = []
+        let remainingLines = max(0, lines.count - start - 1)
+        hunkLines.reserveCapacity(min(max(oldCount, newCount), remainingLines))
         var oldSeen = 0
         var newSeen = 0
         var i = start + 1

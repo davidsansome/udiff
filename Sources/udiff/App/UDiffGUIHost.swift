@@ -8,16 +8,36 @@ final class UDiffAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate 
     private var window: NSWindow?
     private var ipcServer: IPCServer?
     private let initialRequest: IPCRequest?
+    private var hasFinishedLaunching = false
 
     init(initialRequest: IPCRequest? = nil) {
         self.initialRequest = initialRequest
         super.init()
     }
 
+    /// Starts the IPC server and any initial diff load *before* `NSApplication.run()`
+    /// so CLI requests connect immediately and `DiffLoader.load` overlaps with AppKit/SwiftUI startup.
+    func startEarlyServices() {
+        startIPCServer()
+        if let req = initialRequest {
+            state.open(
+                source: req.source,
+                title: req.title,
+                contextLines: req.contextLines,
+                waitForReview: req.waitForReview,
+                requestID: req.id
+            )
+        }
+    }
+
     func applicationDidFinishLaunching(_ notification: Notification) {
+        hasFinishedLaunching = true
         NSApp.setActivationPolicy(.regular)
         if ProcessInfo.processInfo.environment["UDIFF_SCROLL_PROFILE"] == "1" {
             ScrollProfiler.shared.start()
+        }
+        if ipcServer == nil {
+            startIPCServer()
         }
         setupMenuBar()
         state.onRequestWindowClose = { [weak self] in
@@ -30,23 +50,12 @@ final class UDiffAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate 
             }
         }
         createAndShowMainWindow()
-        startIPCServer()
 
-        // Pre-warm Tree-sitter highlight queries in the background so first file opens instantly
-        DispatchQueue.global(qos: .utility).async {
+        // Pre-warm remaining Tree-sitter queries lazily after startup settles so they don't compete with initial load
+        DispatchQueue.global(qos: .background).asyncAfter(deadline: .now() + 0.6) {
             for lang in DiffLanguage.allCases where lang != .plainText {
                 _ = TreeSitterEngine.shared.highlightQuery(for: lang)
             }
-        }
-
-        if let req = initialRequest {
-            state.open(
-                source: req.source,
-                title: req.title,
-                contextLines: req.contextLines,
-                waitForReview: req.waitForReview,
-                requestID: req.id
-            )
         }
 
         NSApp.activate(ignoringOtherApps: true)
@@ -109,22 +118,22 @@ final class UDiffAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate 
     }
 
     private func startIPCServer() {
+        let appState = self.state
         let server = IPCServer { [weak self] request, reply in
-            Task { @MainActor in
-                guard let self else {
-                    reply(IPCResponse(ok: false, error: "App unavailable"))
-                    return
-                }
-                self.bringToFront()
-                self.state.open(
-                    source: request.source,
-                    title: request.title,
-                    contextLines: request.contextLines,
-                    waitForReview: request.waitForReview,
-                    requestID: request.id,
-                    completion: reply
-                )
-            }
+            // Kick off DiffLoader.load immediately on this background IPC thread (no @MainActor hop first!)
+            UDiffAppState.openFromBackground(
+                appState: appState,
+                source: request.source,
+                title: request.title,
+                contextLines: request.contextLines,
+                waitForReview: request.waitForReview,
+                requestID: request.id,
+                onActivate: { [weak self] in
+                    guard let self, self.hasFinishedLaunching else { return }
+                    self.bringToFront()
+                },
+                completion: reply
+            )
         }
         do {
             try server.start()
@@ -187,6 +196,7 @@ enum UDiffGUIHost {
         let app = NSApplication.shared
         let delegate = UDiffAppDelegate(initialRequest: initialRequest)
         retainedDelegate = delegate
+        delegate.startEarlyServices()
         app.delegate = delegate
         app.run()
     }

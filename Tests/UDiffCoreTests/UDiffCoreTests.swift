@@ -1216,4 +1216,69 @@ final class UDiffCoreTests: XCTestCase {
             """
         )
     }
+
+    func testTreeSitterLineRangeHighlightingMatchesFullHighlightingOnRequestedLines() {
+        let lines = [
+            "import Foundation",
+            "struct Sample {",
+            "    let a: Int = 1",
+            "    let b: String = \"hello\"",
+            "    func compute(x: Int) -> Int {",
+            "        // comment line",
+            "        return x + a",
+            "    }",
+            "}"
+        ]
+
+        let full = TreeSitterEngine.shared.highlightLines(lines, language: .swift)
+        let partial = TreeSitterEngine.shared.highlightLines(
+            lines,
+            language: .swift,
+            lineRanges: [2..<4, 5..<7, 3..<4] // includes overlapping range to test merging
+        )
+
+        XCTAssertEqual(partial.count, lines.count)
+        // Requested lines should match full-file highlighting exactly
+        for row in [2, 3, 5, 6] {
+            XCTAssertEqual(partial[row], full[row], "Mismatch on requested line \(row)")
+            XCTAssertFalse(partial[row].isEmpty, "Expected syntax tokens on line \(row)")
+        }
+        // Unrequested lines should remain empty
+        for row in [0, 1, 4, 7, 8] {
+            XCTAssertTrue(partial[row].isEmpty, "Expected empty tokens on unrequested line \(row)")
+        }
+    }
+
+    func testUnifiedDiffParserHunkHeaderEdgeCases() {
+        let diff = """
+        diff --git a/a.txt b/a.txt
+        --- a/a.txt
+        +++ b/a.txt
+        @@ -1 +1 @@
+        -old
+        +new
+        @@ -10,2 +10,3 @@ func contextHeader() {
+         stay
+        -gone
+        +added1
+        +added2
+        """
+        let patches = UnifiedDiffParser.parse(diff)
+        XCTAssertEqual(patches.count, 1)
+        XCTAssertEqual(patches[0].hunks.count, 2)
+
+        let h0 = patches[0].hunks[0]
+        XCTAssertEqual(h0.oldStart, 1)
+        XCTAssertEqual(h0.oldCount, 1)
+        XCTAssertEqual(h0.newStart, 1)
+        XCTAssertEqual(h0.newCount, 1)
+        XCTAssertEqual(h0.headerContext, "")
+
+        let h1 = patches[0].hunks[1]
+        XCTAssertEqual(h1.oldStart, 10)
+        XCTAssertEqual(h1.oldCount, 2)
+        XCTAssertEqual(h1.newStart, 10)
+        XCTAssertEqual(h1.newCount, 3)
+        XCTAssertEqual(h1.headerContext, "func contextHeader() {")
+    }
 }

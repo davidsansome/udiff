@@ -62,67 +62,67 @@ enum UDiffTheme {
     static let codeText = NSColor.textColor
     static let lineNumberText = NSColor.secondaryLabelColor
 
-    // MARK: - Syntax Highlight Colors
+    // MARK: - Syntax Highlight Colors (cached static instances — zero per-token allocations)
+
+    private static let keywordColor = dynamic(
+        light: NSColor(red: 0.61, green: 0.14, blue: 0.58, alpha: 1.0),
+        dark: NSColor(red: 0.99, green: 0.42, blue: 0.64, alpha: 1.0)
+    )
+    private static let typeColor = dynamic(
+        light: NSColor(red: 0.11, green: 0.36, blue: 0.56, alpha: 1.0),
+        dark: NSColor(red: 0.36, green: 0.84, blue: 0.88, alpha: 1.0)
+    )
+    private static let functionColor = dynamic(
+        light: NSColor(red: 0.22, green: 0.32, blue: 0.68, alpha: 1.0),
+        dark: NSColor(red: 0.44, green: 0.72, blue: 0.99, alpha: 1.0)
+    )
+    private static let stringColor = dynamic(
+        light: NSColor(red: 0.77, green: 0.10, blue: 0.09, alpha: 1.0),
+        dark: NSColor(red: 0.99, green: 0.50, blue: 0.44, alpha: 1.0)
+    )
+    private static let numberColor = dynamic(
+        light: NSColor(red: 0.11, green: 0.00, blue: 0.81, alpha: 1.0),
+        dark: NSColor(red: 0.82, green: 0.75, blue: 0.41, alpha: 1.0)
+    )
+    private static let commentColor = dynamic(
+        light: NSColor(red: 0.36, green: 0.42, blue: 0.47, alpha: 1.0),
+        dark: NSColor(red: 0.49, green: 0.55, blue: 0.60, alpha: 1.0)
+    )
+    private static let propertyColor = dynamic(
+        light: NSColor(red: 0.24, green: 0.50, blue: 0.53, alpha: 1.0),
+        dark: NSColor(red: 0.49, green: 0.82, blue: 0.68, alpha: 1.0)
+    )
+    private static let attributeColor = dynamic(
+        light: NSColor(red: 0.52, green: 0.34, blue: 0.14, alpha: 1.0),
+        dark: NSColor(red: 0.90, green: 0.67, blue: 0.38, alpha: 1.0)
+    )
+    private static let constantColor = dynamic(
+        light: NSColor(red: 0.42, green: 0.20, blue: 0.66, alpha: 1.0),
+        dark: NSColor(red: 0.74, green: 0.60, blue: 0.99, alpha: 1.0)
+    )
+    private static let operatorColor = dynamic(
+        light: NSColor(red: 0.30, green: 0.30, blue: 0.34, alpha: 1.0),
+        dark: NSColor(red: 0.82, green: 0.84, blue: 0.88, alpha: 1.0)
+    )
+    private static let punctuationColor = dynamic(
+        light: NSColor(red: 0.38, green: 0.38, blue: 0.42, alpha: 1.0),
+        dark: NSColor(red: 0.68, green: 0.70, blue: 0.74, alpha: 1.0)
+    )
 
     static func syntaxColor(for capture: SyntaxCapture) -> NSColor {
         switch capture {
-        case .keyword:
-            return dynamic(
-                light: NSColor(red: 0.61, green: 0.14, blue: 0.58, alpha: 1.0),
-                dark: NSColor(red: 0.99, green: 0.42, blue: 0.64, alpha: 1.0)
-            )
-        case .type:
-            return dynamic(
-                light: NSColor(red: 0.11, green: 0.36, blue: 0.56, alpha: 1.0),
-                dark: NSColor(red: 0.36, green: 0.84, blue: 0.88, alpha: 1.0)
-            )
-        case .function:
-            return dynamic(
-                light: NSColor(red: 0.22, green: 0.32, blue: 0.68, alpha: 1.0),
-                dark: NSColor(red: 0.44, green: 0.72, blue: 0.99, alpha: 1.0)
-            )
-        case .string:
-            return dynamic(
-                light: NSColor(red: 0.77, green: 0.10, blue: 0.09, alpha: 1.0),
-                dark: NSColor(red: 0.99, green: 0.50, blue: 0.44, alpha: 1.0)
-            )
-        case .number:
-            return dynamic(
-                light: NSColor(red: 0.11, green: 0.00, blue: 0.81, alpha: 1.0),
-                dark: NSColor(red: 0.82, green: 0.75, blue: 0.41, alpha: 1.0)
-            )
-        case .comment:
-            return dynamic(
-                light: NSColor(red: 0.36, green: 0.42, blue: 0.47, alpha: 1.0),
-                dark: NSColor(red: 0.49, green: 0.55, blue: 0.60, alpha: 1.0)
-            )
-        case .property:
-            return dynamic(
-                light: NSColor(red: 0.24, green: 0.50, blue: 0.53, alpha: 1.0),
-                dark: NSColor(red: 0.49, green: 0.82, blue: 0.68, alpha: 1.0)
-            )
-        case .attribute:
-            return dynamic(
-                light: NSColor(red: 0.52, green: 0.34, blue: 0.14, alpha: 1.0),
-                dark: NSColor(red: 0.90, green: 0.67, blue: 0.38, alpha: 1.0)
-            )
-        case .constant:
-            return dynamic(
-                light: NSColor(red: 0.42, green: 0.20, blue: 0.66, alpha: 1.0),
-                dark: NSColor(red: 0.74, green: 0.60, blue: 0.99, alpha: 1.0)
-            )
-        case .operator:
-            return dynamic(
-                light: NSColor(red: 0.30, green: 0.30, blue: 0.34, alpha: 1.0),
-                dark: NSColor(red: 0.82, green: 0.84, blue: 0.88, alpha: 1.0)
-            )
-        case .punctuation:
-            return dynamic(
-                light: NSColor(red: 0.38, green: 0.38, blue: 0.42, alpha: 1.0),
-                dark: NSColor(red: 0.68, green: 0.70, blue: 0.74, alpha: 1.0)
-            )
-        case .variable:
-            return NSColor.textColor
+        case .keyword: return keywordColor
+        case .type: return typeColor
+        case .function: return functionColor
+        case .string: return stringColor
+        case .number: return numberColor
+        case .comment: return commentColor
+        case .property: return propertyColor
+        case .attribute: return attributeColor
+        case .constant: return constantColor
+        case .operator: return operatorColor
+        case .punctuation: return punctuationColor
+        case .variable: return NSColor.textColor
         }
     }
 

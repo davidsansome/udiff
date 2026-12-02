@@ -109,16 +109,25 @@ struct CLIOptions {
 // MARK: - App Launcher & IPC Dispatch
 
 func dispatchToRunningOrNewApp(_ request: IPCRequest) throws -> IPCResponse {
-    if !IPCClient.isServerRunning() {
+    // Fast path: try sending directly in a single socket connect (avoids extra isServerRunning round-trip)
+    do {
+        return try IPCClient.send(request)
+    } catch IPCError.connectFailed {
+        // App is not running yet — launch it and wait with tight polling for the IPC socket
         try launchGUIAppInBackground()
-        // Wait up to 4 seconds for IPC socket to come up
         let deadline = Date().addingTimeInterval(4.0)
+        var attempts = 0
         while Date() < deadline {
-            if IPCClient.isServerRunning() { break }
-            usleep(50_000) // 50ms
+            do {
+                return try IPCClient.send(request)
+            } catch IPCError.connectFailed {
+                attempts += 1
+                // Tight 5ms polling for the first 500ms, then 20ms backoff
+                usleep(attempts < 100 ? 5_000 : 20_000)
+            }
         }
+        return try IPCClient.send(request)
     }
-    return try IPCClient.send(request)
 }
 
 func launchGUIAppInBackground() throws {
@@ -347,10 +356,21 @@ if options.mode == .app || launchedByFinder {
         initial = nil
     }
     // If another udiff GUI is already running, forward the request and exit cleanly
-    if IPCClient.isServerRunning() {
-        if let initial {
-            _ = try? IPCClient.send(initial)
+    if let initial {
+        do {
+            let response = try IPCClient.send(initial)
+            if !response.ok {
+                fputs("μdiff error: \(response.error ?? "unknown error")\n", stderr)
+                exit(1)
+            }
+            exit(0)
+        } catch IPCError.connectFailed {
+            // No running GUI instance — proceed to launch this one
+        } catch {
+            fputs("μdiff error: \(error.localizedDescription)\n", stderr)
+            exit(1)
         }
+    } else if IPCClient.isServerRunning() {
         exit(0)
     }
     MainActor.assumeIsolated {

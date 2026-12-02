@@ -772,10 +772,10 @@ final class CodeRowCellView: NSView {
 
     private func buildCTLine(expanded: String, original: String, hasTabs: Bool, tokens: [SyntaxToken]) -> CTLine {
         let t0 = CFAbsoluteTimeGetCurrent()
-        let font = FontMetricsCache.metrics(for: fontSize).font
+        let baseAttrs = FontMetricsCache.metrics(for: fontSize).baseCodeAttrs
         let attributed = NSMutableAttributedString(
             string: expanded,
-            attributes: [.font: font, .foregroundColor: UDiffTheme.codeText]
+            attributes: baseAttrs
         )
         let maxLen = (expanded as NSString).length
         for token in tokens {
@@ -927,10 +927,7 @@ final class CodeRowCellView: NSView {
         // Line number + subtle '+' indicator in gutter
         if let ln = lineNumber {
             let numStr = String(ln) as NSString
-            let numAttrs: [NSAttributedString.Key: Any] = [
-                .font: metrics.gutterFont,
-                .foregroundColor: NSColor.tertiaryLabelColor
-            ]
+            let numAttrs = metrics.gutterAttrs
             let numSize = numStr.size(withAttributes: numAttrs)
             let numX = originX + gutterWidth - 6 - numSize.width
             let numY = floor((height - numSize.height) / 2.0)

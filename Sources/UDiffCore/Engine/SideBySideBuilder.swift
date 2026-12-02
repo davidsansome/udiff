@@ -77,6 +77,11 @@ public enum SideBySideBuilder {
         }
 
         var rows: [SideBySideRow] = []
+        if let oldCount = oldLines?.count, let newCount = newLines?.count {
+            rows.reserveCapacity(max(oldCount, newCount) + 16)
+        } else if let count = oldLines?.count ?? newLines?.count {
+            rows.reserveCapacity(count + 16)
+        }
         var nextId = 0
         var addedCount = 0
         var deletedCount = 0

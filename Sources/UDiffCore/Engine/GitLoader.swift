@@ -49,10 +49,24 @@ public enum DiffLoader {
         return URL(fileURLWithPath: "/usr/bin/git")
     }()
 
+    /// Cached isolated git environment so we don't re-filter ProcessInfo.environment on every git call.
+    private static let baseGitEnvironment: [String: String] = {
+        let allowedGitEnv: Set<String> = ["GIT_SSH", "GIT_SSH_COMMAND", "GIT_ASKPASS", "GIT_SSL_CAINFO", "GIT_SSL_CAPATH"]
+        var env = ProcessInfo.processInfo.environment.filter { key, _ in
+            !key.hasPrefix("GIT_") || allowedGitEnv.contains(key)
+        }
+        env["GIT_TERMINAL_PROMPT"] = "0"
+        if env["GIT_SSH_COMMAND"] == nil {
+            env["GIT_SSH_COMMAND"] = "ssh -oBatchMode=yes"
+        }
+        return env
+    }()
+
     public static func load(
         source: DiffSourceSpec,
         customTitle: String? = nil,
-        includeBranchContext: Bool = true
+        includeBranchContext: Bool = true,
+        skipRemoteFetchIfPresent: Bool = false
     ) throws -> DiffDocument {
         switch source {
         case .gitLocal(let repoPath, let revSpec):
@@ -67,7 +81,8 @@ public enum DiffLoader {
                 url: url,
                 revSpec: revSpec,
                 customTitle: customTitle,
-                includeBranchContext: includeBranchContext
+                includeBranchContext: includeBranchContext,
+                skipFetchIfPresent: skipRemoteFetchIfPresent
             )
         case .githubPR(let reference, let repo):
             return try GitHubPRLoader.load(
@@ -304,32 +319,13 @@ public enum DiffLoader {
         let branchContext = preloadedBranchContext ?? parallelBox.branch
         mark("blobs (\(blobSpecs.count)) + branch")
 
-        let files = patches.map { patch -> FileDiff in
-            let oldLines: [String]?
-            if patch.status == .added || patch.status == .binary {
-                oldLines = nil
-            } else if let oldRef, oldRef != emptyTreeSHA {
-                oldLines = blobCache["\(oldRef):\(patch.oldPath)"]
-            } else {
-                oldLines = nil
-            }
-
-            let newLines: [String]?
-            if patch.status == .deleted || patch.status == .binary {
-                newLines = nil
-            } else if let newRef, newRef != emptyTreeSHA {
-                newLines = blobCache["\(newRef):\(patch.newPath)"]
-            } else {
-                let fullURL = URL(fileURLWithPath: repoRoot).appendingPathComponent(patch.newPath)
-                if let data = try? Data(contentsOf: fullURL) {
-                    newLines = splitLines(String(decoding: data, as: UTF8.self))
-                } else {
-                    newLines = nil
-                }
-            }
-
-            return SideBySideBuilder.buildFileDiff(from: patch, oldLines: oldLines, newLines: newLines)
-        }
+        let files = buildFileDiffs(
+            patches: patches,
+            oldRef: oldRef,
+            newRef: newRef,
+            blobCache: blobCache,
+            workingTreeRoot: newRef == nil ? repoRoot : nil
+        )
         mark("SideBySideBuilder")
 
         return DiffDocument(
@@ -348,7 +344,8 @@ public enum DiffLoader {
         url rawURL: String,
         revSpec: String?,
         customTitle: String?,
-        includeBranchContext: Bool = true
+        includeBranchContext: Bool = true,
+        skipFetchIfPresent: Bool = false
     ) throws -> DiffDocument {
         try validateRemoteURL(rawURL)
 
@@ -384,7 +381,13 @@ public enum DiffLoader {
         // 3. Bare blobless clone/fetch into ~/Library/Caches/udiff/repos/<sha256>.git
         let (cacheBase, bareDir) = try bareCachePaths(forRemoteURL: cloneURL)
 
-        try ensureRemoteBareCache(cloneURL: cloneURL, bareDir: bareDir, cacheBase: cacheBase, revSpec: effectiveRev)
+        try ensureRemoteBareCache(
+            cloneURL: cloneURL,
+            bareDir: bareDir,
+            cacheBase: cacheBase,
+            revSpec: effectiveRev,
+            skipFetchIfPresent: skipFetchIfPresent
+        )
 
         let targetRev = (effectiveRev?.isEmpty == false) ? effectiveRev! : "HEAD"
         return try loadBareGit(
@@ -439,15 +442,13 @@ public enum DiffLoader {
         }
         let blobCache = batchReadGitBlobs(specs: blobSpecs, cwd: bareRepoPath, credentialHelper: credentialHelper)
 
-        let files = patches.map { patch -> FileDiff in
-            let oldLines = (patch.status == .added || patch.status == .binary || oldRef == emptyTreeSHA)
-                ? nil
-                : blobCache["\(oldRef):\(patch.oldPath)"]
-            let newLines = (patch.status == .deleted || patch.status == .binary || newRef == emptyTreeSHA)
-                ? nil
-                : blobCache["\(newRef):\(patch.newPath)"]
-            return SideBySideBuilder.buildFileDiff(from: patch, oldLines: oldLines, newLines: newLines)
-        }
+        let files = buildFileDiffs(
+            patches: patches,
+            oldRef: oldRef,
+            newRef: newRef,
+            blobCache: blobCache,
+            workingTreeRoot: nil
+        )
 
         return DiffDocument(
             title: customTitle ?? displayTitle,
@@ -459,11 +460,18 @@ public enum DiffLoader {
         )
     }
 
+    private static func isImmutableHexSHA(_ value: String) -> Bool {
+        (value.count == 40 || value.count == 64) && value.utf8.allSatisfy { b in
+            (b >= 48 && b <= 57) || (b >= 97 && b <= 102) || (b >= 65 && b <= 70)
+        }
+    }
+
     private static func ensureRemoteBareCache(
         cloneURL: String,
         bareDir: URL,
         cacheBase: URL,
-        revSpec: String?
+        revSpec: String?,
+        skipFetchIfPresent: Bool = false
     ) throws {
         remoteCacheLock.lock()
         defer { remoteCacheLock.unlock() }
@@ -486,6 +494,15 @@ public enum DiffLoader {
                 throw error
             }
         } else {
+            // Fast path: when switching commits in an already-loaded remote repo and the immutable
+            // commit SHA is already in the local bare cache, skip network fetch!
+            if skipFetchIfPresent,
+               let spec = revSpec,
+               isImmutableHexSHA(spec),
+               (try? runGit(["cat-file", "-e", "--end-of-options", "\(spec)^{commit}"], cwd: bareDir.path)) != nil {
+                return
+            }
+
             // Ensure refspec is configured for caches created earlier
             _ = try? runGit(
                 ["config", "remote.origin.fetch", "+refs/heads/*:refs/heads/*"],
@@ -572,30 +589,43 @@ public enum DiffLoader {
                 blobSpecs.append("\(newRef):\(patch.newPath)")
             }
         }
-        let blobCache = batchReadGitBlobs(specs: blobSpecs, cwd: bareRepoPath)
+        let specsSnapshot = blobSpecs
+        final class BareParallelBox: @unchecked Sendable {
+            var blobs: [String: [String]] = [:]
+            var branch: BranchCommitContext?
+        }
+        let parallelBox = BareParallelBox()
+        let parallelGroup = DispatchGroup()
 
-        let files = patches.map { patch -> FileDiff in
-            let oldLines = (patch.status == .added || patch.status == .binary || oldRef == emptyTreeSHA)
-                ? nil
-                : blobCache["\(oldRef):\(patch.oldPath)"]
-            let newLines = (patch.status == .deleted || patch.status == .binary || newRef == emptyTreeSHA)
-                ? nil
-                : blobCache["\(newRef):\(patch.newPath)"]
-            return SideBySideBuilder.buildFileDiff(from: patch, oldLines: oldLines, newLines: newLines)
+        parallelGroup.enter()
+        DispatchQueue.global(qos: .userInitiated).async {
+            parallelBox.blobs = batchReadGitBlobs(specs: specsSnapshot, cwd: bareRepoPath)
+            parallelGroup.leave()
         }
 
-        let branchContext: BranchCommitContext?
-        if let preloadedBranchContext {
-            branchContext = preloadedBranchContext
-        } else if includeBranchContext, let sha = resolvedSingleCommitSHA {
-            branchContext = loadLinearBranchContext(
-                cwd: bareRepoPath,
-                activeCommitSHA: sha,
-                repoLocation: .remote(url: remoteURL)
-            )
-        } else {
-            branchContext = nil
+        if preloadedBranchContext == nil, includeBranchContext, let sha = resolvedSingleCommitSHA {
+            parallelGroup.enter()
+            DispatchQueue.global(qos: .userInitiated).async {
+                parallelBox.branch = loadLinearBranchContext(
+                    cwd: bareRepoPath,
+                    activeCommitSHA: sha,
+                    repoLocation: .remote(url: remoteURL)
+                )
+                parallelGroup.leave()
+            }
         }
+
+        parallelGroup.wait()
+        let blobCache = parallelBox.blobs
+        let branchContext = preloadedBranchContext ?? parallelBox.branch
+
+        let files = buildFileDiffs(
+            patches: patches,
+            oldRef: oldRef,
+            newRef: newRef,
+            blobCache: blobCache,
+            workingTreeRoot: nil
+        )
 
         return DiffDocument(
             title: customTitle ?? displayTitle,
@@ -879,6 +909,65 @@ public enum DiffLoader {
         return String(decoding: data, as: UTF8.self)
     }
 
+    /// Builds `FileDiff` objects from parsed patches, parallelizing across cores when there are multiple files.
+    private static func buildFileDiffs(
+        patches: [ParsedFilePatch],
+        oldRef: String?,
+        newRef: String?,
+        blobCache: [String: [String]],
+        workingTreeRoot: String?
+    ) -> [FileDiff] {
+        guard !patches.isEmpty else { return [] }
+
+        @Sendable func buildOne(_ patch: ParsedFilePatch) -> FileDiff {
+            let oldLines: [String]?
+            if patch.status == .added || patch.status == .binary {
+                oldLines = nil
+            } else if let oldRef, oldRef != emptyTreeSHA {
+                oldLines = blobCache["\(oldRef):\(patch.oldPath)"]
+            } else {
+                oldLines = nil
+            }
+
+            let newLines: [String]?
+            if patch.status == .deleted || patch.status == .binary {
+                newLines = nil
+            } else if let newRef, newRef != emptyTreeSHA {
+                newLines = blobCache["\(newRef):\(patch.newPath)"]
+            } else if let workingTreeRoot {
+                let fullURL = URL(fileURLWithPath: workingTreeRoot).appendingPathComponent(patch.newPath)
+                if let data = try? Data(contentsOf: fullURL) {
+                    newLines = splitLines(String(decoding: data, as: UTF8.self))
+                } else {
+                    newLines = nil
+                }
+            } else {
+                newLines = nil
+            }
+
+            return SideBySideBuilder.buildFileDiff(from: patch, oldLines: oldLines, newLines: newLines)
+        }
+
+        if patches.count <= 2 {
+            return patches.map(buildOne)
+        }
+
+        let count = patches.count
+        let storage = UnsafeMutablePointer<FileDiff>.allocate(capacity: count)
+        defer {
+            storage.deinitialize(count: count)
+            storage.deallocate()
+        }
+        struct SendablePtr: @unchecked Sendable {
+            let base: UnsafeMutablePointer<FileDiff>
+        }
+        let ptr = SendablePtr(base: storage)
+        DispatchQueue.concurrentPerform(iterations: count) { idx in
+            ptr.base.advanced(by: idx).initialize(to: buildOne(patches[idx]))
+        }
+        return Array(UnsafeBufferPointer(start: storage, count: count))
+    }
+
     // MARK: - Git Subprocess Helpers
 
     /// Fetches all requested `<rev>:<path>` blobs in a single `git cat-file --batch` subprocess.
@@ -901,13 +990,7 @@ public enum DiffLoader {
         ])
         process.arguments = args
         process.currentDirectoryURL = URL(fileURLWithPath: cwd)
-
-        let allowedGitEnv: Set<String> = ["GIT_SSH", "GIT_SSH_COMMAND", "GIT_ASKPASS", "GIT_SSL_CAINFO", "GIT_SSL_CAPATH"]
-        var env = ProcessInfo.processInfo.environment.filter { key, _ in
-            !key.hasPrefix("GIT_") || allowedGitEnv.contains(key)
-        }
-        env["GIT_TERMINAL_PROMPT"] = "0"
-        process.environment = env
+        process.environment = baseGitEnvironment
 
         let inPipe = Pipe()
         let outPipe = Pipe()
@@ -952,52 +1035,104 @@ public enum DiffLoader {
         group.wait()
         exitSemaphore.wait()
 
-        // Parse git cat-file --batch output:
+        // Parse git cat-file --batch output zero-copy to locate each blob slice:
         //   <oid> <type> <size>\n<contents>\n
         // or:
         //   <spec> missing\n
-        var result: [String: [String]] = [:]
-        let bytes = Array(outBox.data)
-        var cursor = 0
-        for spec in uniqueSpecs {
-            guard cursor < bytes.count else { break }
-            // Find end of header line
-            var lineEnd = cursor
-            while lineEnd < bytes.count && bytes[lineEnd] != 0x0A {
-                lineEnd += 1
-            }
-            let header = String(decoding: bytes[cursor..<lineEnd], as: UTF8.self)
-            cursor = min(bytes.count, lineEnd + 1)
+        let rawData = outBox.data
+        var slices: [(spec: String, range: Range<Int>)] = []
+        slices.reserveCapacity(uniqueSpecs.count)
 
-            if header.hasSuffix(" missing") || header.hasSuffix(" ambiguous") {
-                continue
+        rawData.withUnsafeBytes { rawBuf in
+            let bytes = rawBuf.bindMemory(to: UInt8.self)
+            let count = bytes.count
+            var cursor = 0
+            for spec in uniqueSpecs {
+                guard cursor < count else { break }
+                var lineEnd = cursor
+                while lineEnd < count && bytes[lineEnd] != 0x0A {
+                    lineEnd += 1
+                }
+                let header = String(decoding: UnsafeBufferPointer(rebasing: bytes[cursor..<lineEnd]), as: UTF8.self)
+                cursor = min(count, lineEnd + 1)
+
+                if header.hasSuffix(" missing") || header.hasSuffix(" ambiguous") {
+                    continue
+                }
+                let parts = header.split(separator: " ")
+                guard parts.count >= 3, let size = Int(parts[2]), size >= 0 else {
+                    break
+                }
+                let contentEnd = min(count, cursor + size)
+                if parts[1] == "blob" {
+                    slices.append((spec: spec, range: cursor..<contentEnd))
+                }
+                cursor = min(count, contentEnd + 1) // skip trailing \n
             }
-            let parts = header.split(separator: " ")
-            guard parts.count >= 3, let size = Int(parts[2]), size >= 0 else {
-                break
+        }
+
+        if slices.isEmpty { return [:] }
+
+        // Decode UTF-8 & split lines in parallel when there are multiple blobs
+        if slices.count <= 2 {
+            var result: [String: [String]] = [:]
+            result.reserveCapacity(slices.count)
+            rawData.withUnsafeBytes { rawBuf in
+                let bytes = rawBuf.bindMemory(to: UInt8.self)
+                for item in slices {
+                    let text = String(decoding: UnsafeBufferPointer(rebasing: bytes[item.range]), as: UTF8.self)
+                    result[item.spec] = splitLines(text)
+                }
             }
-            let contentEnd = min(bytes.count, cursor + size)
-            if parts[1] == "blob" {
-                let text = String(decoding: bytes[cursor..<contentEnd], as: UTF8.self)
-                result[spec] = splitLines(text)
-            }
-            cursor = min(bytes.count, contentEnd + 1) // skip trailing \n
+            return result
+        }
+
+        let sliceCount = slices.count
+        let storage = UnsafeMutablePointer<[String]>.allocate(capacity: sliceCount)
+        defer {
+            storage.deinitialize(count: sliceCount)
+            storage.deallocate()
+        }
+        struct SendableLinesPtr: @unchecked Sendable {
+            let base: UnsafeMutablePointer<[String]>
+        }
+        let ptr = SendableLinesPtr(base: storage)
+        let slicesSnapshot = slices
+        DispatchQueue.concurrentPerform(iterations: sliceCount) { idx in
+            let range = slicesSnapshot[idx].range
+            let text = String(decoding: rawData[range], as: UTF8.self)
+            ptr.base.advanced(by: idx).initialize(to: splitLines(text))
+        }
+
+        var result: [String: [String]] = [:]
+        result.reserveCapacity(sliceCount)
+        for (idx, item) in slices.enumerated() {
+            result[item.spec] = storage[idx]
         }
         return result
     }
 
     private static func splitLines(_ text: String) -> [String] {
-        let normalized = text
-            .replacingOccurrences(of: "\r\n", with: "\n")
-            .replacingOccurrences(of: "\r", with: "\n")
-        var lines = normalized.components(separatedBy: "\n")
+        let normalized: String
+        if text.utf8.contains(0x0D) {
+            normalized = text
+                .replacingOccurrences(of: "\r\n", with: "\n")
+                .replacingOccurrences(of: "\r", with: "\n")
+        } else {
+            normalized = text
+        }
+        var lines = normalized.split(separator: "\n", omittingEmptySubsequences: false).map(String.init)
         if lines.last == "" {
             lines.removeLast()
         }
         return lines
     }
 
-    public static func runGit(_ arguments: [String], cwd: String, credentialHelper: String? = nil) throws -> String {
+    public static func runGit(
+        _ arguments: [String],
+        cwd: String,
+        credentialHelper: String? = nil
+    ) throws -> String {
         let process = Process()
         process.executableURL = gitExecutableURL
         var fullArgs: [String] = []
@@ -1017,17 +1152,7 @@ public enum DiffLoader {
         let errPipe = Pipe()
         process.standardOutput = outPipe
         process.standardError = errPipe
-
-        // Isolate git environment: strip GIT_* vars except safe SSH/auth/proxy allowlist
-        let allowedGitEnv: Set<String> = ["GIT_SSH", "GIT_SSH_COMMAND", "GIT_ASKPASS", "GIT_SSL_CAINFO", "GIT_SSL_CAPATH"]
-        var env = ProcessInfo.processInfo.environment.filter { key, _ in
-            !key.hasPrefix("GIT_") || allowedGitEnv.contains(key)
-        }
-        env["GIT_TERMINAL_PROMPT"] = "0"
-        if env["GIT_SSH_COMMAND"] == nil {
-            env["GIT_SSH_COMMAND"] = "ssh -oBatchMode=yes"
-        }
-        process.environment = env
+        process.environment = baseGitEnvironment
 
         let exitSemaphore = DispatchSemaphore(value: 0)
         process.terminationHandler = { _ in

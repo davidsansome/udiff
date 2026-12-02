@@ -88,10 +88,23 @@ public struct ASTBlockRange: Hashable, Sendable {
 public final class TreeSitterEngine: @unchecked Sendable {
     public static let shared = TreeSitterEngine()
 
-    private let lock = NSLock()
-    private var cachedQueries: [DiffLanguage: Query] = [:]
+    private struct CompiledQuery {
+        let query: Query
+        let captureMap: [SyntaxCapture?]
+        let hasPredicates: Bool
+    }
 
-    private init() {}
+    private let lock = NSLock()
+    private var cachedQueries: [DiffLanguage: CompiledQuery] = [:]
+    private let compileLocks: [DiffLanguage: NSLock]
+
+    private init() {
+        var locks: [DiffLanguage: NSLock] = [:]
+        for lang in DiffLanguage.allCases {
+            locks[lang] = NSLock()
+        }
+        self.compileLocks = locks
+    }
 
     public func tsLanguage(for language: DiffLanguage) -> Language? {
         switch language {
@@ -113,6 +126,25 @@ public final class TreeSitterEngine: @unchecked Sendable {
     }
 
     public func highlightQuery(for language: DiffLanguage) -> Query? {
+        compiledHighlightQuery(for: language)?.query
+    }
+
+    private func compiledHighlightQuery(for language: DiffLanguage) -> CompiledQuery? {
+        guard language != .plainText else { return nil }
+
+        lock.lock()
+        if let existing = cachedQueries[language] {
+            lock.unlock()
+            return existing
+        }
+        lock.unlock()
+
+        // Per-language compile lock prevents thundering-herd duplicate compilation
+        // when multiple threads highlight files of the same language on cold start.
+        let langLock = compileLocks[language]!
+        langLock.lock()
+        defer { langLock.unlock() }
+
         lock.lock()
         if let existing = cachedQueries[language] {
             lock.unlock()
@@ -150,12 +182,25 @@ public final class TreeSitterEngine: @unchecked Sendable {
             compiled = nil
         }
 
-        if let compiled {
-            lock.lock()
-            cachedQueries[language] = compiled
-            lock.unlock()
+        guard let compiled else { return nil }
+
+        // Precompute O(1) capture-index -> SyntaxCapture? table once per query
+        var captureMap: [SyntaxCapture?] = []
+        captureMap.reserveCapacity(compiled.captureCount)
+        for idx in 0..<compiled.captureCount {
+            let capture = compiled.captureName(for: idx).flatMap { SyntaxCapture.from(captureName: $0) }
+            captureMap.append(capture)
         }
-        return compiled
+        let entry = CompiledQuery(
+            query: compiled,
+            captureMap: captureMap,
+            hasPredicates: compiled.hasPredicates
+        )
+
+        lock.lock()
+        cachedQueries[language] = entry
+        lock.unlock()
+        return entry
     }
 
     private static let baseCHighlightQuery = """
@@ -207,11 +252,44 @@ public final class TreeSitterEngine: @unchecked Sendable {
 
     // MARK: - Syntax Highlighting
 
-    public func highlightLines(_ lines: [String], language: DiffLanguage) -> [[SyntaxToken]] {
+    public func highlightLines(
+        _ lines: [String],
+        language: DiffLanguage,
+        lineRanges: [Range<Int>]? = nil
+    ) -> [[SyntaxToken]] {
         guard !lines.isEmpty else { return [] }
         guard let tsLang = tsLanguage(for: language),
-              let query = highlightQuery(for: language) else {
+              let compiled = compiledHighlightQuery(for: language) else {
             return Array(repeating: [], count: lines.count)
+        }
+
+        let normalizedRanges: [Range<Int>]?
+        if let lineRanges {
+            let clamped = lineRanges.compactMap { r -> Range<Int>? in
+                let lo = max(0, min(r.lowerBound, lines.count))
+                let hi = max(lo, min(r.upperBound, lines.count))
+                return hi > lo ? lo..<hi : nil
+            }.sorted { $0.lowerBound < $1.lowerBound }
+            if clamped.isEmpty {
+                return Array(repeating: [], count: lines.count)
+            }
+            var merged: [Range<Int>] = []
+            merged.reserveCapacity(clamped.count)
+            for r in clamped {
+                if let last = merged.last, r.lowerBound <= last.upperBound {
+                    merged[merged.count - 1] = last.lowerBound..<max(last.upperBound, r.upperBound)
+                } else {
+                    merged.append(r)
+                }
+            }
+            // If merged ranges already cover the entire file, skip setPointRange overhead
+            if merged.count == 1 && merged[0].lowerBound == 0 && merged[0].upperBound == lines.count {
+                normalizedRanges = nil
+            } else {
+                normalizedRanges = merged
+            }
+        } else {
+            normalizedRanges = nil
         }
 
         let fullText = lines.joined(separator: "\n")
@@ -226,16 +304,17 @@ public final class TreeSitterEngine: @unchecked Sendable {
             return Array(repeating: [], count: lines.count)
         }
 
-        let cursor = query.execute(in: tree)
-        let resolvingCursor = cursor.resolve(with: Predicate.Context(textProvider: fullText.predicateTextProvider))
-
+        let captureMap = compiled.captureMap
+        let captureMapCount = captureMap.count
         var perLine: [[SyntaxToken]] = Array(repeating: [], count: lines.count)
         let lineUTF16Counts = lines.map { $0.utf16.count }
+        let lineCount = lines.count
 
-        for match in resolvingCursor {
+        @inline(__always)
+        func recordMatch(_ match: QueryMatch, rowFilter: Range<Int>?) {
             for capture in match.captures {
-                guard let name = capture.name,
-                      let kind = SyntaxCapture.from(captureName: name) else {
+                let idx = capture.index
+                guard idx >= 0 && idx < captureMapCount, let kind = captureMap[idx] else {
                     continue
                 }
                 let pointRange = capture.node.pointRange
@@ -245,10 +324,20 @@ public final class TreeSitterEngine: @unchecked Sendable {
                 let startUTF16Col = Int(pointRange.lowerBound.column) / 2
                 let endUTF16Col = Int(pointRange.upperBound.column) / 2
 
-                guard startRow >= 0 && startRow < lines.count else { continue }
-                let clampedEndRow = min(endRow, lines.count - 1)
+                guard startRow >= 0 && startRow < lineCount else { continue }
+                let clampedEndRow = min(endRow, lineCount - 1)
+                let iterStart: Int
+                let iterEnd: Int
+                if let rowFilter {
+                    iterStart = max(startRow, rowFilter.lowerBound)
+                    iterEnd = min(clampedEndRow, rowFilter.upperBound - 1)
+                    guard iterStart <= iterEnd else { continue }
+                } else {
+                    iterStart = startRow
+                    iterEnd = clampedEndRow
+                }
 
-                for row in startRow...clampedEndRow {
+                for row in iterStart...iterEnd {
                     let rowUTF16Len = lineUTF16Counts[row]
                     if rowUTF16Len == 0 { continue }
 
@@ -264,6 +353,39 @@ public final class TreeSitterEngine: @unchecked Sendable {
                             capture: kind
                         ))
                     }
+                }
+            }
+        }
+
+        let predicateContext: SwiftTreeSitter.Predicate.Context? = compiled.hasPredicates
+            ? SwiftTreeSitter.Predicate.Context(textProvider: fullText.predicateTextProvider)
+            : nil
+
+        if let ranges = normalizedRanges {
+            for r in ranges {
+                let cursor = compiled.query.execute(in: tree)
+                cursor.setPointRange(
+                    range: Point(row: r.lowerBound, column: 0)..<Point(row: r.upperBound, column: 0)
+                )
+                if let predicateContext {
+                    for match in cursor.resolve(with: predicateContext) {
+                        recordMatch(match, rowFilter: r)
+                    }
+                } else {
+                    for match in cursor {
+                        recordMatch(match, rowFilter: r)
+                    }
+                }
+            }
+        } else {
+            let cursor = compiled.query.execute(in: tree)
+            if let predicateContext {
+                for match in cursor.resolve(with: predicateContext) {
+                    recordMatch(match, rowFilter: nil)
+                }
+            } else {
+                for match in cursor {
+                    recordMatch(match, rowFilter: nil)
                 }
             }
         }

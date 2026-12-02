@@ -35,8 +35,25 @@ final class DiffSession: Identifiable {
     var commentRevision: Int = 0
     @ObservationIgnored private var displayItemsCache: [String: (contextLines: Int, items: [DisplayItem])] = [:]
     @ObservationIgnored private var inFlightHighlightIDs: Set<String> = []
+    @ObservationIgnored private var fullHighlightedFileIDs: Set<String> = []
+    @ObservationIgnored private var inFlightFullHighlightIDs: Set<String> = []
+    @ObservationIgnored private var commitCache: [String: CachedCommitState] = [:]
+    @ObservationIgnored private var commitCacheOrder: [String] = []
+    @ObservationIgnored private var commitCacheTotalLines: Int = 0
+    @ObservationIgnored var commitSelectionGeneration: Int = 0
+    @ObservationIgnored private let activeDocRevisionCounter = LockedInt(0)
+    private static let maxCachedCommits = 15
+    private static let maxCachedLinesPerCommit = 50_000
+    private static let maxTotalCachedLines = 150_000
     private var completionHandler: (@Sendable (IPCResponse) -> Void)?
     private var hasSubmitted = false
+
+    private struct CachedCommitState {
+        let document: DiffDocument
+        let highlightCache: [String: FileHighlightCache]
+        let fullHighlightedFileIDs: Set<String>
+        let lineCount: Int
+    }
 
     init(
         id: String = UUID().uuidString,
@@ -53,7 +70,62 @@ final class DiffSession: Identifiable {
         self.completionHandler = completionHandler
     }
 
-    func replaceDocument(_ newDoc: DiffDocument) {
+    func cacheCurrentCommitIfApplicable() {
+        guard let activeSHA = document.branchContext?.activeCommitSHA, !activeSHA.isEmpty else { return }
+        let lineCount = document.files.reduce(0) { sum, f in
+            sum + (f.oldLines?.count ?? 0) + (f.newLines?.count ?? 0) + f.rows.count
+        }
+        guard lineCount <= Self.maxCachedLinesPerCommit else { return }
+
+        if let existing = commitCache[activeSHA] {
+            commitCacheTotalLines -= existing.lineCount
+        }
+        commitCache[activeSHA] = CachedCommitState(
+            document: document,
+            highlightCache: highlightCache,
+            fullHighlightedFileIDs: fullHighlightedFileIDs,
+            lineCount: lineCount
+        )
+        commitCacheTotalLines += lineCount
+        commitCacheOrder.removeAll { $0 == activeSHA }
+        commitCacheOrder.append(activeSHA)
+        while commitCacheOrder.count > Self.maxCachedCommits || commitCacheTotalLines > Self.maxTotalCachedLines {
+            guard !commitCacheOrder.isEmpty else { break }
+            let evicted = commitCacheOrder.removeFirst()
+            if let removed = commitCache.removeValue(forKey: evicted) {
+                commitCacheTotalLines -= removed.lineCount
+            }
+        }
+    }
+
+    func restoreCachedCommit(sha: String, contextLines: Int) -> Bool {
+        guard let cached = commitCache.removeValue(forKey: sha) else { return false }
+        commitCacheTotalLines = max(0, commitCacheTotalLines - cached.lineCount)
+        commitCacheOrder.removeAll { $0 == sha }
+
+        cacheCurrentCommitIfApplicable()
+        self.document = cached.document
+        self.selectedFileID = cached.document.files.first?.id
+        self.expansionsByFile = [:]
+        self.displayItemsCache = [:]
+        self.activeCommentTarget = nil
+        self.commentDraftText = ""
+        self.highlightCache = cached.highlightCache
+        self.fullHighlightedFileIDs = cached.fullHighlightedFileIDs
+        self.inFlightHighlightIDs = []
+        self.inFlightFullHighlightIDs = []
+        self.documentRevision += 1
+        self.activeDocRevisionCounter.set(self.documentRevision)
+        self.highlightRevision += 1
+        HoverWordBroadcaster.shared.setHoveredWord(nil)
+        // Finish any unhighlighted or partially highlighted files
+        prehighlightAllFiles(contextLines: contextLines)
+        ensureAllFilesFullHighlighted(qos: .utility)
+        return true
+    }
+
+    func replaceDocument(_ newDoc: DiffDocument, contextLines: Int = 6) {
+        cacheCurrentCommitIfApplicable()
         self.document = newDoc
         self.selectedFileID = newDoc.files.first?.id
         self.expansionsByFile = [:]
@@ -63,10 +135,13 @@ final class DiffSession: Identifiable {
         self.editingCommentID = nil
         self.editingCommentDraftText = ""
         self.highlightCache = [:]
+        self.fullHighlightedFileIDs = []
         self.inFlightHighlightIDs = []
+        self.inFlightFullHighlightIDs = []
         self.documentRevision += 1
+        self.activeDocRevisionCounter.set(self.documentRevision)
         HoverWordBroadcaster.shared.setHoveredWord(nil)
-        prehighlightAllFiles()
+        prehighlightAllFiles(contextLines: contextLines)
     }
 
     var selectedFile: FileDiff? {
@@ -110,6 +185,7 @@ final class DiffSession: Identifiable {
         fileExpansions[gapIndex] = gap
         invalidateDisplayItems(forFileID: file.id)
         expansionsByFile[file.id] = fileExpansions
+        ensureFullHighlighted(for: file)
     }
 
     func expandAll(file: FileDiff, gapIndex: Int) {
@@ -119,6 +195,7 @@ final class DiffSession: Identifiable {
         fileExpansions[gapIndex] = gap
         invalidateDisplayItems(forFileID: file.id)
         expansionsByFile[file.id] = fileExpansions
+        ensureFullHighlighted(for: file)
     }
 
     func expandAllInFile(_ file: FileDiff, contextLines: Int) {
@@ -133,6 +210,7 @@ final class DiffSession: Identifiable {
         }
         invalidateDisplayItems(forFileID: file.id)
         expansionsByFile[file.id] = fileExpansions
+        ensureFullHighlighted(for: file)
     }
 
     func collapseAllInFile(_ file: FileDiff) {
@@ -180,11 +258,15 @@ final class DiffSession: Identifiable {
         fileExpansions[divider.gapIndex] = gap
         invalidateDisplayItems(forFileID: file.id)
         expansionsByFile[file.id] = fileExpansions
+        ensureFullHighlighted(for: file)
     }
 
-    /// Pre-highlights all files in the document in parallel on background threads and applies
-    /// the result in a single UI update so scrolling never stalls waiting for lazy highlighting.
-    func prehighlightAllFiles() {
+    /// Two-phase progressive syntax highlighting:
+    /// 1. Immediately highlights visible lines of the first files (and then remaining files' visible lines)
+    ///    using Tree-sitter point ranges so the initial viewport renders with full syntax highlighting in milliseconds.
+    /// 2. Quietly backfills full-file highlights in the background so expanding collapsed gaps is also instant.
+    func prehighlightAllFiles(contextLines: Int = 6) {
+        let effectiveContext = contextLinesOverride ?? contextLines
         let targets = document.files.filter {
             $0.language != .plainText
                 && highlightCache[$0.id] == nil
@@ -193,28 +275,119 @@ final class DiffSession: Identifiable {
         guard !targets.isEmpty else { return }
         for f in targets { inFlightHighlightIDs.insert(f.id) }
 
+        // Split into priority (first files visible on initial open) and remaining files
+        let priorityCount = min(4, targets.count)
+        let priorityFiles = Array(targets[..<priorityCount])
+        let remainingFiles = Array(targets[priorityCount...])
         let targetDocRevision = documentRevision
+        let revCounter = activeDocRevisionCounter
+
         DispatchQueue.global(qos: .userInitiated).async {
-            final class ResultBox: @unchecked Sendable {
+            guard revCounter.get() == targetDocRevision else { return }
+            // Phase 1a: Visible lines of the first files -> publish immediately!
+            let (priorityMap, priorityFullIDs) = Self.computeVisibleBatch(
+                files: priorityFiles,
+                contextLines: effectiveContext
+            )
+            let priorityIDs = priorityFiles.map(\.id)
+            Task { @MainActor in
+                for id in priorityIDs { self.inFlightHighlightIDs.remove(id) }
+                guard self.documentRevision == targetDocRevision else { return }
+                for (id, cache) in priorityMap where !self.fullHighlightedFileIDs.contains(id) {
+                    self.highlightCache[id] = cache
+                }
+                self.fullHighlightedFileIDs.formUnion(priorityFullIDs)
+                self.highlightRevision += 1
+            }
+
+            // Phase 1b: Visible lines of remaining files (in batches so large diffs paint progressively)
+            var needsFullBackfill: [FileDiff] = priorityFiles.filter { !priorityFullIDs.contains($0.id) }
+            if !remainingFiles.isEmpty {
+                let batchSize = 8
+                var offset = 0
+                while offset < remainingFiles.count {
+                    guard revCounter.get() == targetDocRevision else { return }
+                    let end = min(offset + batchSize, remainingFiles.count)
+                    let batch = Array(remainingFiles[offset..<end])
+                    let (batchMap, batchFullIDs) = Self.computeVisibleBatch(
+                        files: batch,
+                        contextLines: effectiveContext
+                    )
+                    let batchIDs = batch.map(\.id)
+                    needsFullBackfill.append(contentsOf: batch.filter { !batchFullIDs.contains($0.id) })
+                    Task { @MainActor in
+                        for id in batchIDs { self.inFlightHighlightIDs.remove(id) }
+                        guard self.documentRevision == targetDocRevision else { return }
+                        for (id, cache) in batchMap where !self.fullHighlightedFileIDs.contains(id) {
+                            self.highlightCache[id] = cache
+                        }
+                        self.fullHighlightedFileIDs.formUnion(batchFullIDs)
+                        self.highlightRevision += 1
+                    }
+                    offset = end
+                }
+            }
+
+            // Phase 2: Quietly backfill full-file highlights at low priority for instant gap expansion
+            if !needsFullBackfill.isEmpty, revCounter.get() == targetDocRevision {
+                Task { @MainActor in
+                    guard self.documentRevision == targetDocRevision else { return }
+                    self.ensureAllFilesFullHighlighted(qos: .utility)
+                }
+            }
+        }
+    }
+
+    func ensureAllFilesFullHighlighted(qos: DispatchQoS.QoSClass = .userInitiated) {
+        let targets = document.files.filter {
+            $0.language != .plainText
+                && !fullHighlightedFileIDs.contains($0.id)
+                && !inFlightFullHighlightIDs.contains($0.id)
+        }
+        guard !targets.isEmpty else { return }
+        for f in targets { inFlightFullHighlightIDs.insert(f.id) }
+        let targetDocRevision = documentRevision
+        let revCounter = activeDocRevisionCounter
+        DispatchQueue.global(qos: qos).async {
+            final class FullBox: @unchecked Sendable {
                 let lock = NSLock()
                 var map: [String: FileHighlightCache] = [:]
             }
-            let box = ResultBox()
-
+            let box = FullBox()
             DispatchQueue.concurrentPerform(iterations: targets.count) { idx in
+                guard revCounter.get() == targetDocRevision else { return }
                 let file = targets[idx]
-                let cache = Self.computeHighlights(for: file)
+                let cache = Self.computeHighlights(for: file, visibleContextLines: nil)
                 box.lock.lock()
                 box.map[file.id] = cache
                 box.lock.unlock()
             }
-
             let finished = box.map
             let ids = targets.map(\.id)
             Task { @MainActor in
-                for id in ids { self.inFlightHighlightIDs.remove(id) }
+                for id in ids { self.inFlightFullHighlightIDs.remove(id) }
                 guard self.documentRevision == targetDocRevision else { return }
                 self.highlightCache.merge(finished) { _, new in new }
+                self.fullHighlightedFileIDs.formUnion(finished.keys)
+                self.highlightRevision += 1
+            }
+        }
+    }
+
+    func ensureFullHighlighted(for file: FileDiff) {
+        guard file.language != .plainText,
+              !fullHighlightedFileIDs.contains(file.id),
+              !inFlightFullHighlightIDs.contains(file.id) else { return }
+        inFlightFullHighlightIDs.insert(file.id)
+        let fileID = file.id
+        let targetDocRevision = documentRevision
+        DispatchQueue.global(qos: .userInitiated).async {
+            let result = Self.computeHighlights(for: file, visibleContextLines: nil)
+            Task { @MainActor in
+                self.inFlightFullHighlightIDs.remove(fileID)
+                guard self.documentRevision == targetDocRevision else { return }
+                self.highlightCache[fileID] = result
+                self.fullHighlightedFileIDs.insert(fileID)
                 self.highlightRevision += 1
             }
         }
@@ -227,53 +400,190 @@ final class DiffSession: Identifiable {
         inFlightHighlightIDs.insert(file.id)
 
         let fileID = file.id
+        let targetDocRevision = documentRevision
         DispatchQueue.global(qos: .userInitiated).async {
-            let result = Self.computeHighlights(for: file)
+            let result = Self.computeHighlights(for: file, visibleContextLines: nil)
             Task { @MainActor in
                 self.inFlightHighlightIDs.remove(fileID)
+                guard self.documentRevision == targetDocRevision else { return }
                 self.highlightCache[fileID] = result
+                self.fullHighlightedFileIDs.insert(fileID)
+                self.highlightRevision += 1
             }
         }
     }
 
-    private nonisolated static func computeHighlights(for file: FileDiff) -> FileHighlightCache {
+    private nonisolated static func computeVisibleBatch(
+        files: [FileDiff],
+        contextLines: Int
+    ) -> (map: [String: FileHighlightCache], fullIDs: Set<String>) {
+        final class BatchBox: @unchecked Sendable {
+            let lock = NSLock()
+            var map: [String: FileHighlightCache] = [:]
+            var fullIDs: Set<String> = []
+        }
+        let box = BatchBox()
+        DispatchQueue.concurrentPerform(iterations: files.count) { idx in
+            let file = files[idx]
+            let (cache, isFull) = computeHighlightsWithCoverage(for: file, visibleContextLines: contextLines)
+            box.lock.lock()
+            box.map[file.id] = cache
+            if isFull { box.fullIDs.insert(file.id) }
+            box.lock.unlock()
+        }
+        return (box.map, box.fullIDs)
+    }
+
+    private nonisolated static func computeHighlights(
+        for file: FileDiff,
+        visibleContextLines: Int?
+    ) -> FileHighlightCache {
+        computeHighlightsWithCoverage(for: file, visibleContextLines: visibleContextLines).cache
+    }
+
+    private nonisolated static func visibleLineRanges(
+        for file: FileDiff,
+        contextLines: Int
+    ) -> (oldRanges: [Range<Int>], newRanges: [Range<Int>], hasHiddenLines: Bool) {
+        let items = SideBySideBuilder.buildDisplayItems(for: file, contextLines: contextLines)
+        var oldRanges: [Range<Int>] = []
+        var newRanges: [Range<Int>] = []
+        var hasHidden = false
+
+        var curOldStart: Int? = nil
+        var curOldEnd: Int = 0
+        var curNewStart: Int? = nil
+        var curNewEnd: Int = 0
+
+        func flushOld() {
+            if let s = curOldStart {
+                oldRanges.append(s..<curOldEnd)
+                curOldStart = nil
+            }
+        }
+        func flushNew() {
+            if let s = curNewStart {
+                newRanges.append(s..<curNewEnd)
+                curNewStart = nil
+            }
+        }
+
+        for item in items {
+            switch item {
+            case .divider(let div):
+                if !div.isUnloaded { hasHidden = true }
+                flushOld()
+                flushNew()
+            case .row(let row):
+                if let o = row.oldLineNumber {
+                    let idx = o - 1
+                    if let _ = curOldStart, idx <= curOldEnd {
+                        curOldEnd = max(curOldEnd, idx + 1)
+                    } else {
+                        flushOld()
+                        curOldStart = idx
+                        curOldEnd = idx + 1
+                    }
+                }
+                if let n = row.newLineNumber {
+                    let idx = n - 1
+                    if let _ = curNewStart, idx <= curNewEnd {
+                        curNewEnd = max(curNewEnd, idx + 1)
+                    } else {
+                        flushNew()
+                        curNewStart = idx
+                        curNewEnd = idx + 1
+                    }
+                }
+            }
+        }
+        flushOld()
+        flushNew()
+        return (oldRanges, newRanges, hasHidden)
+    }
+
+    private nonisolated static func computeHighlightsWithCoverage(
+        for file: FileDiff,
+        visibleContextLines: Int?
+    ) -> (cache: FileHighlightCache, isFull: Bool) {
         let language = file.language
-        var oldMap: [Int: [SyntaxToken]] = [:]
-        var newMap: [Int: [SyntaxToken]] = [:]
 
-        if let oldLines = file.oldLines {
-            let highlighted = TreeSitterEngine.shared.highlightLines(oldLines, language: language)
-            for (idx, tokens) in highlighted.enumerated() where !tokens.isEmpty {
-                oldMap[idx + 1] = tokens
+        let oldRanges: [Range<Int>]?
+        let newRanges: [Range<Int>]?
+        let isFull: Bool
+        if let ctx = visibleContextLines, (file.oldLines != nil || file.newLines != nil) {
+            let vis = visibleLineRanges(for: file, contextLines: ctx)
+            if vis.hasHiddenLines {
+                oldRanges = vis.oldRanges
+                newRanges = vis.newRanges
+                isFull = false
+            } else {
+                oldRanges = nil
+                newRanges = nil
+                isFull = true
             }
         } else {
-            let presentOld = file.rows.compactMap { row -> (Int, String)? in
-                guard let ln = row.oldLineNumber, let text = row.oldText else { return nil }
-                return (ln, text)
+            oldRanges = nil
+            newRanges = nil
+            isFull = true
+        }
+
+        final class SideBox: @unchecked Sendable {
+            var oldMap: [Int: [SyntaxToken]] = [:]
+            var newMap: [Int: [SyntaxToken]] = [:]
+        }
+        let sideBox = SideBox()
+
+        @Sendable func highlightOld() {
+            var map: [Int: [SyntaxToken]] = [:]
+            if let oldLines = file.oldLines {
+                let highlighted = TreeSitterEngine.shared.highlightLines(oldLines, language: language, lineRanges: oldRanges)
+                for (idx, tokens) in highlighted.enumerated() where !tokens.isEmpty {
+                    map[idx + 1] = tokens
+                }
+            } else {
+                let presentOld = file.rows.compactMap { row -> (Int, String)? in
+                    guard let ln = row.oldLineNumber, let text = row.oldText else { return nil }
+                    return (ln, text)
+                }
+                let highlighted = TreeSitterEngine.shared.highlightLines(presentOld.map(\.1), language: language)
+                for (i, tokens) in highlighted.enumerated() where !tokens.isEmpty {
+                    map[presentOld[i].0] = tokens
+                }
             }
-            let highlighted = TreeSitterEngine.shared.highlightLines(presentOld.map(\.1), language: language)
-            for (i, tokens) in highlighted.enumerated() where !tokens.isEmpty {
-                oldMap[presentOld[i].0] = tokens
+            sideBox.oldMap = map
+        }
+
+        @Sendable func highlightNew() {
+            var map: [Int: [SyntaxToken]] = [:]
+            if let newLines = file.newLines {
+                let highlighted = TreeSitterEngine.shared.highlightLines(newLines, language: language, lineRanges: newRanges)
+                for (idx, tokens) in highlighted.enumerated() where !tokens.isEmpty {
+                    map[idx + 1] = tokens
+                }
+            } else {
+                let presentNew = file.rows.compactMap { row -> (Int, String)? in
+                    guard let ln = row.newLineNumber, let text = row.newText else { return nil }
+                    return (ln, text)
+                }
+                let highlighted = TreeSitterEngine.shared.highlightLines(presentNew.map(\.1), language: language)
+                for (i, tokens) in highlighted.enumerated() where !tokens.isEmpty {
+                    map[presentNew[i].0] = tokens
+                }
+            }
+            sideBox.newMap = map
+        }
+
+        // Highlight old and new sides concurrently using concurrentPerform (inline-safe, zero pool starvation)
+        DispatchQueue.concurrentPerform(iterations: 2) { side in
+            if side == 0 {
+                highlightOld()
+            } else {
+                highlightNew()
             }
         }
 
-        if let newLines = file.newLines {
-            let highlighted = TreeSitterEngine.shared.highlightLines(newLines, language: language)
-            for (idx, tokens) in highlighted.enumerated() where !tokens.isEmpty {
-                newMap[idx + 1] = tokens
-            }
-        } else {
-            let presentNew = file.rows.compactMap { row -> (Int, String)? in
-                guard let ln = row.newLineNumber, let text = row.newText else { return nil }
-                return (ln, text)
-            }
-            let highlighted = TreeSitterEngine.shared.highlightLines(presentNew.map(\.1), language: language)
-            for (i, tokens) in highlighted.enumerated() where !tokens.isEmpty {
-                newMap[presentNew[i].0] = tokens
-            }
-        }
-
-        return FileHighlightCache(oldLineTokens: oldMap, newLineTokens: newMap)
+        return (FileHighlightCache(oldLineTokens: sideBox.oldMap, newLineTokens: sideBox.newMap), isFull)
     }
 
     // MARK: - Inline Review Comments
@@ -412,6 +722,7 @@ final class UDiffAppState {
                 session.contextLinesOverride = nil
                 session.invalidateDisplayItems()
                 session.expansionsByFile = [:]
+                session.ensureAllFilesFullHighlighted()
             }
         }
     }
@@ -423,11 +734,100 @@ final class UDiffAppState {
     private var inFlightOpens: Int = 0
     private var inFlightCommitLoads: Int = 0
     var hasInFlightOpens: Bool { inFlightOpens > 0 }
-    var isLoading: Bool { inFlightOpens > 0 || inFlightCommitLoads > 0 }
+    var isLoading: Bool = false
     var errorMessage: String?
     var showOpenSheet: Bool = false
     /// Invoked when the last open session is submitted; closing the main window terminates the app.
     @ObservationIgnored var onRequestWindowClose: (() -> Void)?
+    @ObservationIgnored private var loadingSpinnerWorkItem: DispatchWorkItem?
+
+    private var activeLoadsCount: Int { inFlightOpens + inFlightCommitLoads }
+
+    private func beginLoading(isOpen: Bool) {
+        if isOpen {
+            inFlightOpens += 1
+        } else {
+            inFlightCommitLoads += 1
+        }
+        errorMessage = nil
+        guard !isLoading, loadingSpinnerWorkItem == nil else { return }
+        // Delay showing the loading overlay by 120ms so fast local diffs never flash a spinner
+        // or trigger an unnecessary SwiftUI view-tree rebuild.
+        let work = DispatchWorkItem { [weak self] in
+            guard let self, self.activeLoadsCount > 0 else { return }
+            self.isLoading = true
+        }
+        loadingSpinnerWorkItem = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.12, execute: work)
+    }
+
+    private func endLoading(isOpen: Bool) {
+        if isOpen {
+            inFlightOpens = max(0, inFlightOpens - 1)
+        } else {
+            inFlightCommitLoads = max(0, inFlightCommitLoads - 1)
+        }
+        if activeLoadsCount == 0 {
+            loadingSpinnerWorkItem?.cancel()
+            loadingSpinnerWorkItem = nil
+            if isLoading {
+                isLoading = false
+            }
+        }
+    }
+
+    /// Starts `DiffLoader.load` immediately on the calling background thread (e.g. IPC server thread)
+    /// without waiting for a `@MainActor` hop first, overlapping git work with UI activation.
+    nonisolated static func openFromBackground(
+        appState: UDiffAppState,
+        source: DiffSourceSpec,
+        title: String? = nil,
+        contextLines overrideContext: Int? = nil,
+        waitForReview: Bool = false,
+        requestID: String = UUID().uuidString,
+        onActivate: (@MainActor @Sendable () -> Void)? = nil,
+        completion: (@Sendable (IPCResponse) -> Void)? = nil
+    ) {
+        let clampedOverride = overrideContext.map { max(0, min(50, $0)) }
+        let loadToken = LoadPairToken()
+        Task { @MainActor in
+            onActivate?()
+            if loadToken.tryBegin() {
+                appState.beginLoading(isOpen: true)
+            }
+        }
+
+        do {
+            let doc = try DiffLoader.load(source: source, customTitle: title)
+            Task { @MainActor in
+                if loadToken.markEndedAndWasBegun() {
+                    appState.endLoading(isOpen: true)
+                }
+                let session = DiffSession(
+                    id: requestID,
+                    document: doc,
+                    isReviewRequested: waitForReview,
+                    contextLinesOverride: clampedOverride,
+                    completionHandler: waitForReview ? completion : nil
+                )
+                appState.sessions.append(session)
+                appState.activeSessionID = session.id
+                session.prehighlightAllFiles(contextLines: clampedOverride ?? appState.contextLines)
+                onActivate?()
+                if !waitForReview {
+                    completion?(IPCResponse(ok: true))
+                }
+            }
+        } catch {
+            Task { @MainActor in
+                if loadToken.markEndedAndWasBegun() {
+                    appState.endLoading(isOpen: true)
+                }
+                appState.errorMessage = error.localizedDescription
+                completion?(IPCResponse(ok: false, error: error.localizedDescription))
+            }
+        }
+    }
 
     init() {
         let savedContext = UserDefaults.standard.object(forKey: "udiff.contextLines") as? Int
@@ -449,48 +849,36 @@ final class UDiffAppState {
         requestID: String = UUID().uuidString,
         completion: (@Sendable (IPCResponse) -> Void)? = nil
     ) {
-        let clampedOverride = overrideContext.map { max(0, min(50, $0)) }
-        inFlightOpens += 1
-        errorMessage = nil
-
+        let appState = self
         DispatchQueue.global(qos: .userInitiated).async {
-            do {
-                let doc = try DiffLoader.load(source: source, customTitle: title)
-                Task { @MainActor in
-                    assert(self.inFlightOpens > 0)
-                    self.inFlightOpens -= 1
-                    let session = DiffSession(
-                        id: requestID,
-                        document: doc,
-                        isReviewRequested: waitForReview,
-                        contextLinesOverride: clampedOverride,
-                        completionHandler: waitForReview ? completion : nil
-                    )
-                    self.sessions.append(session)
-                    self.activeSessionID = session.id
-                    session.prehighlightAllFiles()
-                    if !waitForReview {
-                        completion?(IPCResponse(ok: true))
-                    }
-                }
-            } catch {
-                Task { @MainActor in
-                    assert(self.inFlightOpens > 0)
-                    self.inFlightOpens -= 1
-                    self.errorMessage = error.localizedDescription
-                    completion?(IPCResponse(ok: false, error: error.localizedDescription))
-                }
-            }
+            Self.openFromBackground(
+                appState: appState,
+                source: source,
+                title: title,
+                contextLines: overrideContext,
+                waitForReview: waitForReview,
+                requestID: requestID,
+                completion: completion
+            )
         }
     }
 
     func selectCommit(in session: DiffSession, commitSHA: String) {
-        guard let branch = session.document.branchContext,
-              branch.activeCommitSHA != commitSHA else { return }
+        guard let branch = session.document.branchContext else { return }
+
+        // Always bump generation first so re-selecting the active commit cancels any in-flight load
+        session.commitSelectionGeneration += 1
+        let generation = session.commitSelectionGeneration
+        guard branch.activeCommitSHA != commitSHA else { return }
+
+        let effectiveContext = session.contextLinesOverride ?? contextLines
+        // Instant path: restore previously viewed commit (including syntax highlights) from memory
+        if session.restoreCachedCommit(sha: commitSHA, contextLines: effectiveContext) {
+            return
+        }
 
         let previousBranch = branch
-        inFlightCommitLoads += 1
-        errorMessage = nil
+        beginLoading(isOpen: false)
 
         DispatchQueue.global(qos: .userInitiated).async {
             do {
@@ -507,7 +895,8 @@ final class UDiffAppState {
                     loaded = try DiffLoader.load(
                         source: .gitRemote(url: url, revSpec: commitSHA),
                         customTitle: nil,
-                        includeBranchContext: !alreadyInBranch
+                        includeBranchContext: !alreadyInBranch,
+                        skipRemoteFetchIfPresent: true
                     )
                 case .githubPR(let remoteURL, let host, let owner, let repo, let number, let prTitle):
                     loaded = try GitHubPRLoader.loadCommit(
@@ -540,14 +929,14 @@ final class UDiffAppState {
                 }
                 let finalDoc = loaded
                 Task { @MainActor in
-                    assert(self.inFlightCommitLoads > 0)
-                    self.inFlightCommitLoads -= 1
-                    session.replaceDocument(finalDoc)
+                    self.endLoading(isOpen: false)
+                    guard session.commitSelectionGeneration == generation else { return }
+                    session.replaceDocument(finalDoc, contextLines: effectiveContext)
                 }
             } catch {
                 Task { @MainActor in
-                    assert(self.inFlightCommitLoads > 0)
-                    self.inFlightCommitLoads -= 1
+                    self.endLoading(isOpen: false)
+                    guard session.commitSelectionGeneration == generation else { return }
                     self.errorMessage = error.localizedDescription
                 }
             }
@@ -580,5 +969,44 @@ final class UDiffAppState {
         for session in sessions {
             session.finishReview(status: "closed")
         }
+    }
+}
+
+private final class LockedInt: @unchecked Sendable {
+    private let lock = NSLock()
+    private var value: Int
+    init(_ initial: Int) { self.value = initial }
+    func get() -> Int {
+        lock.lock()
+        defer { lock.unlock() }
+        return value
+    }
+    func set(_ newValue: Int) {
+        lock.lock()
+        value = newValue
+        lock.unlock()
+    }
+}
+
+/// Ensures `beginLoading` and `endLoading` stay balanced even when `DiffLoader.load`
+/// finishes before the initial `@MainActor` `beginLoading` task executes.
+private final class LoadPairToken: @unchecked Sendable {
+    private let lock = NSLock()
+    private var begun = false
+    private var ended = false
+
+    func tryBegin() -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        if ended { return false }
+        begun = true
+        return true
+    }
+
+    func markEndedAndWasBegun() -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        ended = true
+        return begun
     }
 }
