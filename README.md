@@ -4,7 +4,7 @@ A lightweight, native macOS side-by-side diff viewer built with Swift, AppKit/Sw
 
 ## Features
 
-- **Inputs**: Local git repos (working tree, single commit, `a..b` or `a...b` ranges), remote git repos & GitHub/GitLab commit/compare URLs, `.diff` / `.patch` files, and piped stdin (`git diff | μdiff -`).
+- **Inputs**: Local git repos (working tree, single commit, `a..b` or `a...b` ranges), GitHub pull requests (individual PR commits via `gh` CLI credentials), remote git repos & GitHub/GitLab commit/compare URLs, `.diff` / `.patch` files, and piped stdin (`git diff | μdiff -`).
 - **Side-by-side view**: Old on the left, new on the right, with colour-coded line & intra-line diffs.
 - **Tree-sitter syntax highlighting**: Built-in support for **Swift, Rust, C++, JavaScript, TypeScript, and TSX**.
 - **Hover word highlighting**: Mouse over any word to highlight all matching occurrences across both panes.
@@ -35,6 +35,9 @@ A lightweight, native macOS side-by-side diff viewer built with Swift, AppKit/Sw
 μdiff abc1234                           # Single commit
 μdiff path/to/changes.patch             # .diff or .patch file
 μdiff https://github.com/org/repo/commit/<sha>
+μdiff https://github.com/org/repo/pull/123       # GitHub PR commits (uses `gh` credentials)
+μdiff --pr 123                                   # PR #123 in current repo
+μdiff --pr org/repo#123                          # PR #123 via shorthand
 git diff --staged | μdiff - --title "Staged"
 
 # Wait for inline review comments and return them to an agent:
@@ -57,6 +60,6 @@ Add μdiff as a stdio MCP server in Antigravity or Claude Code (keeping the `mcp
 ```
 
 Exposed MCP tools:
-- `open_diff(repo, rev, title, context_lines, wait_for_review)`
+- `open_diff(repo, rev, pr, title, context_lines, wait_for_review)`
 - `open_patch(path, diff_text, title, context_lines, wait_for_review)`
-- `review_diff(repo, rev, patch_path, title)`
+- `review_diff(repo, rev, pr, patch_path, title)`

@@ -21,6 +21,12 @@ Use μdiff (invoke via `udiff`; `μdiff` and `µdiff` are also installed as CLI 
   udiff main..feature
   udiff <commit-sha>
   ```
+- **GitHub Pull Request (lists each PR commit individually using `gh` CLI credentials):**
+  ```bash
+  udiff https://github.com/owner/repo/pull/123
+  udiff --pr 123
+  udiff --pr owner/repo#123
+  ```
 - **Specific local repo or remote repo / GitHub URL:**
   ```bash
   udiff --repo /path/to/repo main..HEAD

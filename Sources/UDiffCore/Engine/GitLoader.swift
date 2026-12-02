@@ -3,6 +3,7 @@ import CryptoKit
 
 public enum DiffLoadError: LocalizedError, Sendable {
     case gitFailed(command: String, stderr: String)
+    case ghFailed(String)
     case fileNotFound(String)
     case invalidRemoteURL(String)
     case invalidArgument(String)
@@ -13,6 +14,8 @@ public enum DiffLoadError: LocalizedError, Sendable {
         switch self {
         case .gitFailed(let cmd, let stderr):
             return "Git command failed (`\(cmd)`): \(stderr)"
+        case .ghFailed(let msg):
+            return msg
         case .fileNotFound(let path):
             return "File not found: \(path)"
         case .invalidRemoteURL(let url):
@@ -28,8 +31,8 @@ public enum DiffLoadError: LocalizedError, Sendable {
 }
 
 public enum DiffLoader {
-    private static let emptyTreeSHA = "4b825dc642cb6eb9a060e54bf8d69288fbee4904"
-    private static let remoteCacheLock = NSLock()
+    static let emptyTreeSHA = "4b825dc642cb6eb9a060e54bf8d69288fbee4904"
+    static let remoteCacheLock = NSLock()
 
     /// Resolves the actual `git` binary directly to bypass macOS's `/usr/bin/git` xcrun shim (~85ms/spawn → ~4ms/spawn).
     private static let gitExecutableURL: URL = {
@@ -65,6 +68,12 @@ public enum DiffLoader {
                 revSpec: revSpec,
                 customTitle: customTitle,
                 includeBranchContext: includeBranchContext
+            )
+        case .githubPR(let reference, let repo):
+            return try GitHubPRLoader.load(
+                reference: reference,
+                repo: repo,
+                customTitle: customTitle
             )
         case .patchFile(let path):
             return try loadPatchFile(path: path, customTitle: customTitle)
@@ -360,6 +369,11 @@ public enum DiffLoader {
             return doc
         }
 
+        // 1.5. GitHub Pull Request URLs (e.g. https://github.com/owner/repo/pull/123)
+        if revSpec == nil, let prRef = GitHubPRLoader.parseURL(rawURL) {
+            return try GitHubPRLoader.load(parsedReference: prRef, customTitle: customTitle)
+        }
+
         // 2. Parse GitHub / GitLab commit or compare URLs into (cloneURL, inferredRevSpec)
         let (cloneURL, effectiveRev) = parseRemoteURL(rawURL, explicitRevSpec: revSpec)
         try validateRemoteURL(cloneURL)
@@ -368,13 +382,7 @@ public enum DiffLoader {
         }
 
         // 3. Bare blobless clone/fetch into ~/Library/Caches/udiff/repos/<sha256>.git
-        let cacheBase = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first!
-            .appendingPathComponent("udiff/repos", isDirectory: true)
-        try FileManager.default.createDirectory(at: cacheBase, withIntermediateDirectories: true)
-
-        let digest = SHA256.hash(data: Data(cloneURL.utf8))
-        let repoHash = digest.prefix(8).map { String(format: "%02x", $0) }.joined()
-        let bareDir = cacheBase.appendingPathComponent("\(repoHash).git", isDirectory: true)
+        let (cacheBase, bareDir) = try bareCachePaths(forRemoteURL: cloneURL)
 
         try ensureRemoteBareCache(cloneURL: cloneURL, bareDir: bareDir, cacheBase: cacheBase, revSpec: effectiveRev)
 
@@ -387,6 +395,67 @@ public enum DiffLoader {
             customTitle: customTitle,
             sourceDescription: "\(cloneURL) (\(targetRev))",
             includeBranchContext: includeBranchContext
+        )
+    }
+
+    static func bareCachePaths(forRemoteURL cloneURL: String) throws -> (cacheBase: URL, bareDir: URL) {
+        let cacheBase = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first!
+            .appendingPathComponent("udiff/repos", isDirectory: true)
+        try FileManager.default.createDirectory(at: cacheBase, withIntermediateDirectories: true)
+
+        let digest = SHA256.hash(data: Data(cloneURL.utf8))
+        let repoHash = digest.prefix(8).map { String(format: "%02x", $0) }.joined()
+        let bareDir = cacheBase.appendingPathComponent("\(repoHash).git", isDirectory: true)
+        return (cacheBase, bareDir)
+    }
+
+    static func loadSingleBareCommit(
+        bareRepoPath: String,
+        commitSHA: String,
+        subtitle: String,
+        customTitle: String?,
+        sourceDescription: String,
+        branchContext: BranchCommitContext?,
+        fallbackCommitInfo: CommitInfo? = nil,
+        credentialHelper: String? = nil
+    ) throws -> DiffDocument {
+        try validateRefToken(commitSHA)
+
+        let parsed = try runGitShow(rev: commitSHA, cwd: bareRepoPath, credentialHelper: credentialHelper)
+        let oldRef = parsed.parent
+        let newRef = parsed.sha
+        let shortSHA = String(parsed.sha.prefix(8))
+        let displayTitle = "\(shortSHA) \(parsed.subject)".trimmingCharacters(in: .whitespaces)
+
+        let patches = UnifiedDiffParser.parse(parsed.patchBody)
+        var blobSpecs: [String] = []
+        for patch in patches where patch.status != .binary {
+            if patch.status != .added && oldRef != emptyTreeSHA {
+                blobSpecs.append("\(oldRef):\(patch.oldPath)")
+            }
+            if patch.status != .deleted && newRef != emptyTreeSHA {
+                blobSpecs.append("\(newRef):\(patch.newPath)")
+            }
+        }
+        let blobCache = batchReadGitBlobs(specs: blobSpecs, cwd: bareRepoPath, credentialHelper: credentialHelper)
+
+        let files = patches.map { patch -> FileDiff in
+            let oldLines = (patch.status == .added || patch.status == .binary || oldRef == emptyTreeSHA)
+                ? nil
+                : blobCache["\(oldRef):\(patch.oldPath)"]
+            let newLines = (patch.status == .deleted || patch.status == .binary || newRef == emptyTreeSHA)
+                ? nil
+                : blobCache["\(newRef):\(patch.newPath)"]
+            return SideBySideBuilder.buildFileDiff(from: patch, oldLines: oldLines, newLines: newLines)
+        }
+
+        return DiffDocument(
+            title: customTitle ?? displayTitle,
+            subtitle: subtitle,
+            sourceDescription: sourceDescription,
+            files: files,
+            branchContext: branchContext,
+            commitInfo: parsed.commitInfo ?? fallbackCommitInfo
         )
     }
 
@@ -548,7 +617,7 @@ public enum DiffLoader {
         let patchBody: String
     }
 
-    private static func runGitShow(rev: String, cwd: String) throws -> ParsedGitShow {
+    private static func runGitShow(rev: String, cwd: String, credentialHelper: String? = nil) throws -> ParsedGitShow {
         let showOut = try runGit(
             [
                 "show", "--first-parent", "-m", "--root",
@@ -558,7 +627,8 @@ public enum DiffLoader {
                 "--format=\(gitShowFormat)",
                 "--end-of-options", rev
             ],
-            cwd: cwd
+            cwd: cwd,
+            credentialHelper: credentialHelper
         )
         return parseGitShowOutput(showOut)
     }
@@ -644,7 +714,7 @@ public enum DiffLoader {
         return ParsedGitShow(sha: "", parent: emptyTreeSHA, subject: "", commitInfo: nil, patchBody: output)
     }
 
-    private static func trimCommitBody(_ raw: String) -> String {
+    static func trimCommitBody(_ raw: String) -> String {
         let withoutLeadingNewlines = raw.drop(while: { $0 == "\n" || $0 == "\r" })
         var end = withoutLeadingNewlines.endIndex
         while end > withoutLeadingNewlines.startIndex {
@@ -812,7 +882,7 @@ public enum DiffLoader {
     // MARK: - Git Subprocess Helpers
 
     /// Fetches all requested `<rev>:<path>` blobs in a single `git cat-file --batch` subprocess.
-    private static func batchReadGitBlobs(specs: [String], cwd: String) -> [String: [String]] {
+    private static func batchReadGitBlobs(specs: [String], cwd: String, credentialHelper: String? = nil) -> [String: [String]] {
         guard !specs.isEmpty else { return [:] }
         // Deduplicate while preserving order
         var seen = Set<String>()
@@ -820,11 +890,16 @@ public enum DiffLoader {
 
         let process = Process()
         process.executableURL = gitExecutableURL
-        process.arguments = [
+        var args: [String] = []
+        if let credentialHelper {
+            args.append(contentsOf: ["-c", "credential.helper=", "-c", "credential.helper=\(credentialHelper)"])
+        }
+        args.append(contentsOf: [
             "-c", "core.quotePath=false",
             "-c", "core.fsmonitor=false",
             "cat-file", "--batch"
-        ]
+        ])
+        process.arguments = args
         process.currentDirectoryURL = URL(fileURLWithPath: cwd)
 
         let allowedGitEnv: Set<String> = ["GIT_SSH", "GIT_SSH_COMMAND", "GIT_ASKPASS", "GIT_SSL_CAINFO", "GIT_SSL_CAPATH"]
@@ -922,14 +997,20 @@ public enum DiffLoader {
         return lines
     }
 
-    public static func runGit(_ arguments: [String], cwd: String) throws -> String {
+    public static func runGit(_ arguments: [String], cwd: String, credentialHelper: String? = nil) throws -> String {
         let process = Process()
         process.executableURL = gitExecutableURL
-        process.arguments = [
+        var fullArgs: [String] = []
+        if let credentialHelper {
+            fullArgs.append(contentsOf: ["-c", "credential.helper=", "-c", "credential.helper=\(credentialHelper)"])
+        }
+        fullArgs.append(contentsOf: [
             "-c", "core.quotePath=false",
             "-c", "core.fsmonitor=false",
             "-c", "log.showSignature=false"
-        ] + arguments
+        ])
+        fullArgs.append(contentsOf: arguments)
+        process.arguments = fullArgs
         process.currentDirectoryURL = URL(fileURLWithPath: cwd)
 
         let outPipe = Pipe()

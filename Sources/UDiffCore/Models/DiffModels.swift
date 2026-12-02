@@ -204,6 +204,7 @@ public struct CommitInfo: Identifiable, Hashable, Codable, Sendable {
 public enum GitRepoLocation: Codable, Sendable, Equatable {
     case local(repoRoot: String)
     case remote(url: String)
+    case githubPR(remoteURL: String, host: String, owner: String, repo: String, number: Int, title: String)
 }
 
 public struct BranchCommitContext: Sendable {
@@ -264,6 +265,7 @@ public struct DiffDocument: Sendable {
 public enum DiffSourceSpec: Codable, Sendable, Equatable {
     case gitLocal(repoPath: String, revSpec: String?)
     case gitRemote(url: String, revSpec: String?)
+    case githubPR(reference: String, repo: String?)
     case patchFile(path: String)
     case rawDiff(text: String, title: String)
 }

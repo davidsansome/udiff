@@ -428,14 +428,6 @@ final class UDiffAppState {
         guard let branch = session.document.branchContext,
               branch.activeCommitSHA != commitSHA else { return }
 
-        let source: DiffSourceSpec
-        switch branch.repoLocation {
-        case .local(let repoRoot):
-            source = .gitLocal(repoPath: repoRoot, revSpec: commitSHA)
-        case .remote(let url):
-            source = .gitRemote(url: url, revSpec: commitSHA)
-        }
-
         let previousBranch = branch
         isLoading = true
         errorMessage = nil
@@ -443,11 +435,31 @@ final class UDiffAppState {
         DispatchQueue.global(qos: .userInitiated).async {
             do {
                 let alreadyInBranch = previousBranch.commits.contains(where: { $0.id == commitSHA })
-                var loaded = try DiffLoader.load(
-                    source: source,
-                    customTitle: nil,
-                    includeBranchContext: !alreadyInBranch
-                )
+                var loaded: DiffDocument
+                switch previousBranch.repoLocation {
+                case .local(let repoRoot):
+                    loaded = try DiffLoader.load(
+                        source: .gitLocal(repoPath: repoRoot, revSpec: commitSHA),
+                        customTitle: nil,
+                        includeBranchContext: !alreadyInBranch
+                    )
+                case .remote(let url):
+                    loaded = try DiffLoader.load(
+                        source: .gitRemote(url: url, revSpec: commitSHA),
+                        customTitle: nil,
+                        includeBranchContext: !alreadyInBranch
+                    )
+                case .githubPR(let remoteURL, let host, let owner, let repo, let number, let prTitle):
+                    loaded = try GitHubPRLoader.loadCommit(
+                        remoteURL: remoteURL,
+                        host: host,
+                        owner: owner,
+                        repo: repo,
+                        number: number,
+                        prTitle: prTitle,
+                        commitSHA: commitSHA
+                    )
+                }
                 // Preserve the full linear branch list if the newly loaded commit is already in it
                 if alreadyInBranch {
                     let preserved = BranchCommitContext(

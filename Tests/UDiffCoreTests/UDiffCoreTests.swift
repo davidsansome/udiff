@@ -343,6 +343,166 @@ final class UDiffCoreTests: XCTestCase {
         XCTAssertNoThrow(try DiffLoader.validateRevSpec("main..feature/foo-bar"))
     }
 
+    // MARK: - GitHub Pull Request Mode
+
+    func testParseGitHubPRURLs() {
+        let pr1 = GitHubPRLoader.parseURL("https://github.com/apple/swift/pull/1234")
+        XCTAssertEqual(pr1, GitHubPRReference(host: "github.com", owner: "apple", repo: "swift", number: 1234))
+
+        let pr2 = GitHubPRLoader.parseURL("https://github.com/apple/swift/pull/1234/files")
+        XCTAssertEqual(pr2, GitHubPRReference(host: "github.com", owner: "apple", repo: "swift", number: 1234))
+
+        let pr3 = GitHubPRLoader.parseURL("https://github.com/apple/swift/pull/1234/commits/abcdef1234567890")
+        XCTAssertEqual(
+            pr3,
+            GitHubPRReference(
+                host: "github.com",
+                owner: "apple",
+                repo: "swift",
+                number: 1234,
+                initialCommitSHA: "abcdef1234567890"
+            )
+        )
+
+        // Unconfigured host is rejected by default for auto-detection, but parsed when requireAuthorizedHost == false
+        XCTAssertNil(GitHubPRLoader.parseURL("https://github.corp.example/org/proj/pull/42/commits"))
+        let prEnterprise = GitHubPRLoader.parseURL(
+            "https://github.corp.example/org/proj/pull/42/commits",
+            requireAuthorizedHost: false
+        )
+        XCTAssertEqual(
+            prEnterprise,
+            GitHubPRReference(host: "github.corp.example", owner: "org", repo: "proj", number: 42)
+        )
+
+        // Authorized host checking against hosts.yml and GH_HOST
+        let sampleHostsYAML = """
+        github.com:
+            git_protocol: ssh
+        github.corp.example:
+            git_protocol: https
+            user: alice
+        """
+        XCTAssertTrue(GitHubPRLoader.isAuthorizedGHHost("github.com", hostsYAML: "", ghHostEnv: nil))
+        XCTAssertTrue(GitHubPRLoader.isAuthorizedGHHost("github.corp.example", hostsYAML: sampleHostsYAML, ghHostEnv: nil))
+        XCTAssertTrue(GitHubPRLoader.isAuthorizedGHHost("ghe.env.example", hostsYAML: "", ghHostEnv: "ghe.env.example"))
+        XCTAssertFalse(GitHubPRLoader.isAuthorizedGHHost("attacker.example", hostsYAML: sampleHostsYAML, ghHostEnv: nil))
+
+        XCTAssertNil(GitHubPRLoader.parseURL("https://github.com/apple/swift/commit/abc1234"))
+        XCTAssertNil(GitHubPRLoader.parseURL("https://github.com/apple/swift/pull/1234.diff"))
+        XCTAssertNil(GitHubPRLoader.parseURL("https://github.com/apple/swift/pull/0"))
+        XCTAssertNil(GitHubPRLoader.parseURL("https://github.com/-bad/swift/pull/5"))
+    }
+
+    func testParseGitHubPRShorthandAndResolveReference() throws {
+        XCTAssertEqual(
+            GitHubPRLoader.parseShorthand("owner/repo#99"),
+            GitHubPRReference(host: "github.com", owner: "owner", repo: "repo", number: 99)
+        )
+        XCTAssertEqual(
+            GitHubPRLoader.parseShorthand("ghe.example.com/org/app#7"),
+            GitHubPRReference(host: "ghe.example.com", owner: "org", repo: "app", number: 7)
+        )
+        XCTAssertNil(GitHubPRLoader.parseShorthand("not-a-pr#0"))
+
+        XCTAssertEqual(
+            try GitHubPRLoader.resolveReference("42", repo: "octocat/hello-world"),
+            GitHubPRReference(host: "github.com", owner: "octocat", repo: "hello-world", number: 42)
+        )
+        XCTAssertEqual(
+            try GitHubPRLoader.resolveReference("#42", repo: "git@github.com:octocat/hello-world.git"),
+            GitHubPRReference(host: "github.com", owner: "octocat", repo: "hello-world", number: 42)
+        )
+        XCTAssertEqual(
+            try GitHubPRLoader.resolveReference("42", repo: "ssh://git@ghe.example.com/octocat/hello-world.git"),
+            GitHubPRReference(host: "ghe.example.com", owner: "octocat", repo: "hello-world", number: 42)
+        )
+
+        // Infer repo from local git origin remote when given a bare PR number
+        let tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("udiff-pr-test-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+        _ = try DiffLoader.runGit(["init"], cwd: tempDir.path)
+        _ = try DiffLoader.runGit(["remote", "add", "origin", "git@github.com:myorg/myrepo.git"], cwd: tempDir.path)
+
+        let inferred = try GitHubPRLoader.resolveReference("17", repo: tempDir.path)
+        XCTAssertEqual(inferred, GitHubPRReference(host: "github.com", owner: "myorg", repo: "myrepo", number: 17))
+    }
+
+    func testParseGitHubPRCommitsJSONPaginatedSlurp() throws {
+        let json = """
+        [
+          [
+            {
+              "sha": "1111111111111111111111111111111111111111",
+              "commit": {
+                "message": "First commit\\n\\nDetailed rationale for first change.",
+                "author": { "name": "Alice", "date": "2026-11-28T10:00:00Z" }
+              },
+              "author": { "login": "alice" }
+            }
+          ],
+          [
+            {
+              "sha": "2222222222222222222222222222222222222222",
+              "commit": {
+                "message": "Second commit",
+                "author": { "name": "", "date": "2026-11-29T15:30:00Z" }
+              },
+              "author": { "login": "bob-gh" }
+            }
+          ]
+        ]
+        """
+        let commits = try GitHubPRLoader.parsePRCommitsJSON(Data(json.utf8))
+        XCTAssertEqual(commits.count, 2)
+        // Reversed to newest-first to match μdiff's commits pane
+        XCTAssertEqual(commits[0].id, "2222222222222222222222222222222222222222")
+        XCTAssertEqual(commits[0].shortHash, "22222222")
+        XCTAssertEqual(commits[0].subject, "Second commit")
+        XCTAssertEqual(commits[0].body, "")
+        XCTAssertEqual(commits[0].author, "bob-gh")
+        XCTAssertEqual(commits[0].date, "2026-11-29")
+
+        XCTAssertEqual(commits[1].id, "1111111111111111111111111111111111111111")
+        XCTAssertEqual(commits[1].subject, "First commit")
+        XCTAssertEqual(commits[1].body, "Detailed rationale for first change.")
+        XCTAssertEqual(commits[1].author, "Alice")
+        XCTAssertEqual(commits[1].date, "2026-11-28")
+    }
+
+    func testMCPServerGitHubPRRouting() throws {
+        final class RequestBox: @unchecked Sendable {
+            let lock = NSLock()
+            var items: [IPCRequest] = []
+            func append(_ req: IPCRequest) {
+                lock.lock()
+                items.append(req)
+                lock.unlock()
+            }
+        }
+        let captured = RequestBox()
+        let server = MCPServer { req in
+            captured.append(req)
+            return IPCResponse(ok: true)
+        }
+
+        _ = server.handleMessageLine(#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"open_diff","arguments":{"pr":"123","repo":"owner/repo"}}}"#)
+        _ = server.handleMessageLine(#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"open_diff","arguments":{"repo":"https://github.com/owner/repo/pull/456"}}}"#)
+        _ = server.handleMessageLine(#"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"review_diff","arguments":{"pr":"owner/repo#789"}}}"#)
+
+        let capturedRequests = captured.items
+        XCTAssertEqual(capturedRequests.count, 3)
+        XCTAssertEqual(capturedRequests[0].source, .githubPR(reference: "123", repo: "owner/repo"))
+        XCTAssertFalse(capturedRequests[0].waitForReview)
+
+        XCTAssertEqual(capturedRequests[1].source, .githubPR(reference: "https://github.com/owner/repo/pull/456", repo: nil))
+
+        XCTAssertEqual(capturedRequests[2].source, .githubPR(reference: "owner/repo#789", repo: FileManager.default.currentDirectoryPath))
+        XCTAssertTrue(capturedRequests[2].waitForReview)
+    }
+
     // MARK: - IPC & MCP Server
 
     func testIPCRoundTripWithReviewComments() throws {

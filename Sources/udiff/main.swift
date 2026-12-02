@@ -7,6 +7,7 @@ import UDiffCore
 struct CLIOptions {
     var mode: Mode = .cli
     var repo: String?
+    var pr: String?
     var title: String?
     var contextLines: Int?
     var waitForReview: Bool = false
@@ -51,6 +52,13 @@ struct CLIOptions {
                     exit(2)
                 }
                 opts.repo = args[i + 1]
+                i += 1
+            case "--pr":
+                guard i + 1 < args.count else {
+                    fputs("μdiff error: \(arg) requires a PR URL, number, or owner/repo#number\n", stderr)
+                    exit(2)
+                }
+                opts.pr = args[i + 1]
                 i += 1
             case "-t", "--title":
                 guard i + 1 < args.count else {
@@ -157,10 +165,32 @@ func launchGUIAppInBackground() throws {
 func resolveSourceSpec(from opts: CLIOptions) throws -> DiffSourceSpec {
     let cwd = FileManager.default.currentDirectoryPath
 
+    // Explicit --pr mode (GitHub pull request using `gh` CLI credentials)
+    if let pr = opts.pr {
+        let resolvedRepo: String?
+        if let repo = opts.repo {
+            let candidatePath = resolvePath(repo, relativeTo: cwd)
+            var isDir: ObjCBool = false
+            if !isRemoteURL(repo),
+               FileManager.default.fileExists(atPath: candidatePath, isDirectory: &isDir),
+               isDir.boolValue {
+                resolvedRepo = candidatePath
+            } else {
+                resolvedRepo = repo
+            }
+        } else {
+            resolvedRepo = cwd
+        }
+        return .githubPR(reference: pr, repo: resolvedRepo)
+    }
+
     // Explicit --repo
     if let repo = opts.repo {
         let rev = opts.positional.first
         if isRemoteURL(repo) {
+            if rev == nil, GitHubPRLoader.parseURL(repo) != nil {
+                return .githubPR(reference: repo, repo: nil)
+            }
             return .gitRemote(url: repo, revSpec: rev)
         }
         return .gitLocal(repoPath: resolvePath(repo, relativeTo: cwd), revSpec: rev)
@@ -178,9 +208,12 @@ func resolveSourceSpec(from opts: CLIOptions) throws -> DiffSourceSpec {
         return .rawDiff(text: text, title: opts.title ?? "Stdin Diff")
     }
 
-    // Remote URL (GitHub commit/compare, remote git repo, or remote .diff/.patch)
+    // Remote URL (GitHub PR, GitHub/GitLab commit/compare, remote git repo, or remote .diff/.patch)
     if isRemoteURL(first) {
         let rev = opts.positional.count > 1 ? opts.positional[1] : nil
+        if rev == nil, GitHubPRLoader.parseURL(first) != nil {
+            return .githubPR(reference: first, repo: nil)
+        }
         return .gitRemote(url: first, revSpec: rev)
     }
 
@@ -219,11 +252,13 @@ func printUsage() {
       μdiff                                   Open working tree (or HEAD) of current git repo
       μdiff <commit | rev1..rev2>             Open commit or commit range in current git repo
       μdiff <file.diff | file.patch>          Open a .diff or .patch file
-      μdiff <remote-url> [rev]                Open a remote git repo or GitHub commit/compare URL
+      μdiff <remote-url> [rev]                Open a remote git repo or GitHub commit/compare/PR URL
+      μdiff --pr <url | #num | owner/repo#N>  Open a GitHub pull request's commits via `gh` CLI
       git diff | μdiff -                      Open a unified diff piped from stdin
 
     OPTIONS:
-      -r, --repo <path|url>    Local git repo path or remote git URL
+      -r, --repo <path|url>    Local git repo path or remote git URL (or owner/repo with --pr)
+          --pr <ref>           GitHub PR URL, number, or owner/repo#number (uses `gh` credentials)
       -t, --title <title>      Custom window/tab title
       -c, --context <N>        Number of context lines around changes (default: 6)
       -w, --wait               Wait for user to submit inline review comments, then print them
@@ -299,7 +334,7 @@ if options.mode == .mcp {
 
 if options.mode == .app || launchedByFinder {
     let initial: IPCRequest?
-    if !options.positional.isEmpty || options.repo != nil {
+    if !options.positional.isEmpty || options.repo != nil || options.pr != nil {
         initial = (try? resolveSourceSpec(from: options)).map {
             IPCRequest(
                 source: $0,

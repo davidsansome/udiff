@@ -30,7 +30,7 @@ struct MainWindowView: View {
                 } label: {
                     Label("Open…", systemImage: "folder.badge.plus")
                 }
-                .help("Open a local repo, remote repo, or .diff/.patch file (⌘O)")
+                .help("Open a local repo, GitHub PR, remote repo, or .diff/.patch file (⌘O)")
                 .keyboardShortcut("o", modifiers: .command)
             }
 
@@ -269,7 +269,7 @@ struct MainWindowView: View {
             Text("μdiff")
                 .font(.system(size: 24, weight: .semibold))
 
-            Text("Lightweight native macOS side-by-side diff viewer.\nOpen a git commit/range, remote repo, or drop a .diff / .patch file here.")
+            Text("Lightweight native macOS side-by-side diff viewer.\nOpen a git commit/range, GitHub pull request, remote repo, or drop a .diff / .patch file here.")
                 .font(.system(size: 13))
                 .foregroundStyle(.secondary)
                 .multilineTextAlignment(.center)
@@ -494,6 +494,7 @@ private struct OpenDiffSheet: View {
 
     enum Mode: String, CaseIterable {
         case localGit = "Local Git"
+        case githubPR = "GitHub PR"
         case remoteGit = "Remote Git"
         case patchFile = "Patch File"
     }
@@ -501,6 +502,8 @@ private struct OpenDiffSheet: View {
     @State private var mode: Mode = .localGit
     @State private var repoPath: String = FileManager.default.currentDirectoryPath
     @State private var revSpec: String = ""
+    @State private var prReference: String = ""
+    @State private var prRepo: String = ""
     @State private var remoteURL: String = ""
     @State private var remoteRev: String = ""
     @State private var patchPath: String = ""
@@ -538,6 +541,23 @@ private struct OpenDiffSheet: View {
                         .font(.caption).foregroundStyle(.secondary)
                     TextField("e.g. HEAD~3..HEAD, main..feature, or abc1234", text: $revSpec)
                         .textFieldStyle(.roundedBorder)
+                }
+
+            case .githubPR:
+                VStack(alignment: .leading, spacing: 8) {
+                    Text("Pull Request URL, owner/repo#number, or PR Number")
+                        .font(.caption).foregroundStyle(.secondary)
+                    TextField("https://github.com/owner/repo/pull/123 or owner/repo#123", text: $prReference)
+                        .textFieldStyle(.roundedBorder)
+
+                    Text("Repository (optional — only needed for bare PR numbers)")
+                        .font(.caption).foregroundStyle(.secondary)
+                    TextField("owner/repo or /path/to/local/repo", text: $prRepo)
+                        .textFieldStyle(.roundedBorder)
+
+                    Text("Uses your authenticated `gh` CLI credentials and lists each PR commit individually.")
+                        .font(.caption2)
+                        .foregroundStyle(.tertiary)
                 }
 
             case .remoteGit:
@@ -578,11 +598,23 @@ private struct OpenDiffSheet: View {
                 }
                 .buttonStyle(.borderedProminent)
                 .keyboardShortcut(.return, modifiers: [])
+                .disabled(isOpenDisabled)
             }
             .padding(.top, 6)
         }
         .padding(20)
-        .frame(width: 480)
+        .frame(width: 500)
+    }
+
+    private var isOpenDisabled: Bool {
+        guard mode == .githubPR else { return false }
+        let trimmedRef = prReference.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmedRef.isEmpty { return true }
+        let numPart = trimmedRef.hasPrefix("#") ? String(trimmedRef.dropFirst()) : trimmedRef
+        if Int(numPart) != nil && prRepo.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            return true
+        }
+        return false
     }
 
     private func submit() {
@@ -591,6 +623,12 @@ private struct OpenDiffSheet: View {
             state.open(source: .gitLocal(
                 repoPath: repoPath,
                 revSpec: revSpec.isEmpty ? nil : revSpec
+            ))
+        case .githubPR:
+            let trimmedRepo = prRepo.trimmingCharacters(in: .whitespacesAndNewlines)
+            state.open(source: .githubPR(
+                reference: prReference.trimmingCharacters(in: .whitespacesAndNewlines),
+                repo: trimmedRepo.isEmpty ? nil : trimmedRepo
             ))
         case .remoteGit:
             state.open(source: .gitRemote(

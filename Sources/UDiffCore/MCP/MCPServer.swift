@@ -90,17 +90,21 @@ public final class MCPServer: @unchecked Sendable {
         [
             [
                 "name": "open_diff",
-                "description": "Open a native macOS side-by-side diff window in μdiff for a local or remote git repository (working tree, commit, or commit range). Returns immediately unless wait_for_review is true.",
+                "description": "Open a native macOS side-by-side diff window in μdiff for a local or remote git repository (working tree, commit, or commit range), or a GitHub pull request (showing each PR commit individually via gh CLI credentials). Returns immediately unless wait_for_review is true.",
                 "inputSchema": [
                     "type": "object",
                     "properties": [
                         "repo": [
                             "type": "string",
-                            "description": "Local repository path or remote git URL (e.g. /path/to/repo or https://github.com/org/repo). Defaults to current working directory if omitted."
+                            "description": "Local repository path or remote git / GitHub PR URL (e.g. /path/to/repo or https://github.com/org/repo/pull/123; also accepts owner/repo when used with 'pr'). Defaults to current working directory if omitted."
                         ],
                         "rev": [
                             "type": "string",
                             "description": "Optional commit SHA, branch, or commit range (e.g. HEAD, main..feature, HEAD~3..HEAD). Omit for working tree changes."
+                        ],
+                        "pr": [
+                            "type": "string",
+                            "description": "Optional GitHub pull request URL, owner/repo#number, or PR number (uses gh CLI credentials and lists each PR commit individually)."
                         ],
                         "title": [
                             "type": "string",
@@ -154,11 +158,15 @@ public final class MCPServer: @unchecked Sendable {
                     "properties": [
                         "repo": [
                             "type": "string",
-                            "description": "Local repository path or remote git URL."
+                            "description": "Local repository path or remote git / GitHub PR URL (also accepts owner/repo when used with 'pr')."
                         ],
                         "rev": [
                             "type": "string",
                             "description": "Optional commit or range (e.g. main..HEAD). Omit for working tree."
+                        ],
+                        "pr": [
+                            "type": "string",
+                            "description": "Optional GitHub pull request URL, owner/repo#number, or PR number (uses gh CLI credentials)."
                         ],
                         "patch_path": [
                             "type": "string",
@@ -185,11 +193,17 @@ public final class MCPServer: @unchecked Sendable {
         case "open_diff":
             let repo = (args["repo"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
             let rev = args["rev"] as? String
+            let pr = (args["pr"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
             let title = args["title"] as? String
             let contextLines = args["context_lines"] as? Int
             let wait = (args["wait_for_review"] as? Bool) ?? false
 
-            let source = makeRepoSource(repo: repo, rev: rev)
+            let source: DiffSourceSpec
+            if let pr, !pr.isEmpty {
+                source = makePRSource(pr: pr, repo: repo)
+            } else {
+                source = makeRepoSource(repo: repo, rev: rev)
+            }
             request = IPCRequest(
                 source: source,
                 title: title,
@@ -223,6 +237,9 @@ public final class MCPServer: @unchecked Sendable {
             let source: DiffSourceSpec
             if let patchPath = args["patch_path"] as? String, !patchPath.isEmpty {
                 source = .patchFile(path: resolveLocalPath(patchPath))
+            } else if let pr = (args["pr"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines), !pr.isEmpty {
+                let repo = (args["repo"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
+                source = makePRSource(pr: pr, repo: repo)
             } else {
                 let repo = (args["repo"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
                 let rev = args["rev"] as? String
@@ -265,9 +282,27 @@ public final class MCPServer: @unchecked Sendable {
         }
     }
 
+    private func makePRSource(pr: String, repo: String?) -> DiffSourceSpec {
+        guard let repo, !repo.isEmpty else {
+            return .githubPR(reference: pr, repo: FileManager.default.currentDirectoryPath)
+        }
+        let candidatePath = resolveLocalPath(repo)
+        var isDir: ObjCBool = false
+        if !repo.contains("://"),
+           !repo.hasPrefix("git@"),
+           FileManager.default.fileExists(atPath: candidatePath, isDirectory: &isDir),
+           isDir.boolValue {
+            return .githubPR(reference: pr, repo: candidatePath)
+        }
+        return .githubPR(reference: pr, repo: repo)
+    }
+
     private func makeRepoSource(repo: String?, rev: String?) -> DiffSourceSpec {
         let target = (repo?.isEmpty == false) ? repo! : FileManager.default.currentDirectoryPath
         if target.hasPrefix("http://") || target.hasPrefix("https://") || target.hasPrefix("git@") || target.hasPrefix("ssh://") {
+            if rev == nil, GitHubPRLoader.parseURL(target) != nil {
+                return .githubPR(reference: target, repo: nil)
+            }
             return .gitRemote(url: target, revSpec: rev)
         }
         return .gitLocal(repoPath: resolveLocalPath(target), revSpec: rev)
