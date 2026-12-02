@@ -54,6 +54,6 @@ udiff --wait --format json --title "Review: <summary>"
 If μdiff is configured as an MCP server (`udiff --mcp`), prefer its structured tools:
 - `open_diff(repo, rev, pr, title, context_lines, wait_for_review)`
 - `open_patch(path, diff_text, title, context_lines, wait_for_review)`
-- `review_diff(repo, rev, pr, patch_path, title)` — opens the diff and waits for the user's inline review comments (supports MCP Tasks in Claude Code and `"background": "always"` + `"timeoutSeconds": -1` in Antigravity).
+- `review_diff(repo, rev, pr, patch_path, title)` — opens the diff and waits for the user's inline review comments (supports MCP Tasks in Claude Code and `"eager": true` + `"background": "always"` + `"timeoutSeconds": -1` in Antigravity).
 - `get_review(id)` — retrieves a saved review by ID from persistent local storage.
 - `get_latest_review(repo, limit)` — retrieves the most recent saved review (optionally filtered by repo), useful for recovering comments if the host restarted mid-review.

@@ -50,7 +50,7 @@ Add μdiff as a stdio MCP server in Antigravity or Claude Code (keeping the `mcp
 
 ### Antigravity (`~/.gemini/config/mcp_config.json`)
 
-Set `"timeoutSeconds": -1` and `"tools.review_diff.background": "always"` so reviews never hit Antigravity's default 3-minute MCP tool timeout and run as native background tasks that automatically wake the agent when you click **Submit Review**:
+Set `"timeoutSeconds": -1`, `"eager": true`, and `"background": "always"` on `review_diff` so reviews never hit Antigravity's default 3-minute MCP tool timeout, run as named native background tasks (via `toolSummary`), and automatically wake the agent when you click **Submit Review**:
 
 ```json
 {
@@ -61,6 +61,7 @@ Set `"timeoutSeconds": -1` and `"tools.review_diff.background": "always"` so rev
       "timeoutSeconds": -1,
       "tools": {
         "review_diff": {
+          "eager": true,
           "background": "always"
         }
       }
