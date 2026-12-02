@@ -800,6 +800,7 @@ final class UDiffCoreTests: XCTestCase {
         XCTAssertTrue(listReply.contains("get_review"))
         XCTAssertTrue(listReply.contains("get_latest_review"))
         XCTAssertTrue(listReply.contains("taskSupport"))
+        XCTAssertTrue(listReply.contains("Review diff in μdiff"))
 
         let getReply = server.handleMessageLine(#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"get_review","arguments":{"id":"rev_abc123"}}}"#) ?? ""
         XCTAssertTrue(getReply.contains("Check nil token"))

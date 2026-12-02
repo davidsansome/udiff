@@ -229,7 +229,12 @@ public final class MCPServer: @unchecked Sendable {
         [
             [
                 "name": "open_diff",
+                "title": "Open diff in μdiff",
                 "description": "Open a native macOS side-by-side diff window in μdiff for a local or remote git repository (working tree, commit, or commit range), or a GitHub pull request (showing each PR commit individually via gh CLI credentials). Returns immediately unless wait_for_review is true.",
+                "annotations": [
+                    "title": "Open diff in μdiff",
+                    "readOnlyHint": true
+                ],
                 "execution": [
                     "taskSupport": "optional"
                 ],
@@ -265,7 +270,12 @@ public final class MCPServer: @unchecked Sendable {
             ],
             [
                 "name": "open_patch",
+                "title": "Open patch in μdiff",
                 "description": "Open a .diff or .patch file (or raw unified diff text) in the native macOS μdiff viewer.",
+                "annotations": [
+                    "title": "Open patch in μdiff",
+                    "readOnlyHint": true
+                ],
                 "execution": [
                     "taskSupport": "optional"
                 ],
@@ -297,7 +307,12 @@ public final class MCPServer: @unchecked Sendable {
             ],
             [
                 "name": "review_diff",
+                "title": "Review diff in μdiff",
                 "description": "Open a diff in μdiff and wait for the user to inspect it, leave inline review comments, and click Submit Review. Returns structured review comments. Supports MCP Tasks for non-blocking background execution, and submitted reviews are also persisted to disk for retrieval via get_review / get_latest_review.",
+                "annotations": [
+                    "title": "Review diff in μdiff",
+                    "readOnlyHint": true
+                ],
                 "execution": [
                     "taskSupport": "optional"
                 ],
@@ -329,7 +344,13 @@ public final class MCPServer: @unchecked Sendable {
             ],
             [
                 "name": "get_review",
+                "title": "Get μdiff review",
                 "description": "Fetch a previously submitted μdiff review by its review ID from persistent local storage (useful if the host restarted mid-review or to re-read an earlier review).",
+                "annotations": [
+                    "title": "Get μdiff review",
+                    "readOnlyHint": true,
+                    "idempotentHint": true
+                ],
                 "inputSchema": [
                     "type": "object",
                     "required": ["id"],
@@ -343,7 +364,13 @@ public final class MCPServer: @unchecked Sendable {
             ],
             [
                 "name": "get_latest_review",
+                "title": "Get latest μdiff review",
                 "description": "Fetch the most recently submitted μdiff review (or list recent reviews when limit > 1) from persistent local storage, optionally filtered by repository path or substring.",
+                "annotations": [
+                    "title": "Get latest μdiff review",
+                    "readOnlyHint": true,
+                    "idempotentHint": true
+                ],
                 "inputSchema": [
                     "type": "object",
                     "properties": [
