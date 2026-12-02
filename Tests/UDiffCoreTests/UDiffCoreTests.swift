@@ -562,4 +562,140 @@ final class UDiffCoreTests: XCTestCase {
         let callReply = server.handleMessageLine(#"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"review_diff","arguments":{"repo":"/tmp","title":"My Review"}}}"#)
         XCTAssertTrue(callReply?.contains("Looks good") == true)
     }
+
+    // MARK: - Header-First File Sorting
+
+    func testHeaderFileSortingRuleByBaseName() {
+        let inputPaths = [
+            "b/gamma.cpp",
+            "a/beta.mm",
+            "a/alpha.cc",
+            "a/alpha.cpp",
+            "a/alpha.m",
+            "a/alpha.mm",
+            "a/alpha.h",
+            "a/alpha.json",
+            "a/beta.h",
+            "b/gamma.h",
+            "a/alpha/sub.cc",
+            "a/alpha/sub.h",
+            "a/alpha_extra.cc",
+            "a/alpha_extra.h",
+            "a/foo.test.cc",
+            "a/foo.test.h",
+            "a/Upper.CC",
+            "a/Upper.H",
+            ".gitignore",
+            "Makefile"
+        ]
+
+        let files = inputPaths.map { path in
+            FileDiff(
+                oldPath: path,
+                newPath: path,
+                status: .modified,
+                language: DiffLanguage.detect(from: path),
+                oldLines: nil,
+                newLines: nil,
+                rows: [],
+                addedCount: 0,
+                deletedCount: 0
+            )
+        }
+
+        let sortedPaths = DiffFileSorter.sort(files).map(\.newPath)
+        XCTAssertEqual(sortedPaths, [
+            ".gitignore",
+            "Makefile",
+            "a/Upper.H",
+            "a/Upper.CC",
+            "a/alpha.h",
+            "a/alpha.cc",
+            "a/alpha.cpp",
+            "a/alpha.m",
+            "a/alpha.mm",
+            "a/alpha.json",
+            "a/alpha/sub.h",
+            "a/alpha/sub.cc",
+            "a/alpha_extra.h",
+            "a/alpha_extra.cc",
+            "a/beta.h",
+            "a/beta.mm",
+            "a/foo.test.h",
+            "a/foo.test.cc",
+            "b/gamma.h",
+            "b/gamma.cpp"
+        ])
+    }
+
+    func testHeaderFileSortingAppliedInDiffDocumentAndDeletedFiles() {
+        let deletedHeader = FileDiff(
+            oldPath: "src/Widget.h",
+            newPath: "/dev/null",
+            status: .deleted,
+            language: .cpp,
+            oldLines: nil,
+            newLines: nil,
+            rows: [],
+            addedCount: 0,
+            deletedCount: 1
+        )
+        let modifiedImpl = FileDiff(
+            oldPath: "src/Widget.cc",
+            newPath: "src/Widget.cc",
+            status: .modified,
+            language: .cpp,
+            oldLines: nil,
+            newLines: nil,
+            rows: [],
+            addedCount: 1,
+            deletedCount: 0
+        )
+
+        let doc = DiffDocument(
+            title: "Deleted header test",
+            sourceDescription: "test",
+            files: [modifiedImpl, deletedHeader]
+        )
+        XCTAssertEqual(doc.files.map(\.commentFilePath), ["src/Widget.h", "src/Widget.cc"])
+
+        let rawDiff = """
+        diff --git a/src/foo.cc b/src/foo.cc
+        index 1111111..2222222 100644
+        --- a/src/foo.cc
+        +++ b/src/foo.cc
+        @@ -1,1 +1,1 @@
+        -int x = 1;
+        +int x = 2;
+        diff --git a/src/foo.h b/src/foo.h
+        index 3333333..4444444 100644
+        --- a/src/foo.h
+        +++ b/src/foo.h
+        @@ -1,1 +1,1 @@
+        -extern int x;
+        +extern const int x;
+        diff --git a/src/bar.m b/src/bar.m
+        index 5555555..6666666 100644
+        --- a/src/bar.m
+        +++ b/src/bar.m
+        @@ -1,1 +1,1 @@
+        -int y = 1;
+        +int y = 2;
+        diff --git a/src/bar.h b/src/bar.h
+        index 7777777..8888888 100644
+        --- a/src/bar.h
+        +++ b/src/bar.h
+        @@ -1,1 +1,1 @@
+        -extern int y;
+        +extern const int y;
+        """
+
+        let parsedDoc = DiffLoader.buildFromRawDiff(text: rawDiff, title: "Raw", sourceDescription: "raw")
+        XCTAssertEqual(parsedDoc.files.map(\.newPath), [
+            "src/bar.h",
+            "src/bar.m",
+            "src/foo.h",
+            "src/foo.cc"
+        ])
+    }
 }

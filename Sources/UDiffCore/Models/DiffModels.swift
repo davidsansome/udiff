@@ -256,7 +256,7 @@ public struct DiffDocument: Sendable {
         self.title = title
         self.subtitle = subtitle
         self.sourceDescription = sourceDescription
-        self.files = files
+        self.files = DiffFileSorter.sort(files)
         self.branchContext = branchContext
         self.commitInfo = commitInfo
     }
