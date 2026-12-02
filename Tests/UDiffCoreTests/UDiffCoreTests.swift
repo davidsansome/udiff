@@ -698,4 +698,149 @@ final class UDiffCoreTests: XCTestCase {
             "src/foo.cc"
         ])
     }
+
+    // MARK: - Commit Tooltip Body Formatting
+
+    func testFormatBodyForTooltipUnwrapsAlphanumericSingleNewlines() {
+        let raw = "This line wraps in the middle\nof a sentence and also wraps\nacross line 3\nwith a number."
+        XCTAssertEqual(
+            CommitInfo.formatBodyForTooltip(raw),
+            "This line wraps in the middle of a sentence and also wraps across line 3 with a number."
+        )
+    }
+
+    func testFormatBodyForTooltipPreservesPunctuationBeforeNewline() {
+        let raw = "First sentence.\nSecond sentence!\nIs this third?\nItems:\n- alpha,\n- beta;\nDone)"
+        XCTAssertEqual(
+            CommitInfo.formatBodyForTooltip(raw),
+            "First sentence.\nSecond sentence!\nIs this third?\nItems:\n- alpha,\n- beta;\nDone)"
+        )
+    }
+
+    func testFormatBodyForTooltipPreservesMultipleConsecutiveNewlines() {
+        let raw = "First paragraph wraps\nhere\n\nSecond paragraph wraps\ntoo\n\n\nThird paragraph."
+        XCTAssertEqual(
+            CommitInfo.formatBodyForTooltip(raw),
+            "First paragraph wraps here\n\nSecond paragraph wraps too\n\n\nThird paragraph."
+        )
+    }
+
+    func testFormatBodyForTooltipHandlesIndentedContinuationsAndBlankLines() {
+        let raw = "- Bullet wraps onto\n  an indented line.\n\nFirst paragraph\n   \nSecond paragraph\n"
+        XCTAssertEqual(
+            CommitInfo.formatBodyForTooltip(raw),
+            "- Bullet wraps onto an indented line.\n\nFirst paragraph\n   \nSecond paragraph\n"
+        )
+    }
+
+    func testFormatBodyForTooltipNormalizesCRLFAndCommitInfoProperty() {
+        let commit = CommitInfo(
+            id: "abc1234",
+            shortHash: "abc1234",
+            subject: "Fix wrapping",
+            body: "Line one\r\nline two.\r\n\r\nNext line\r\ncontinues."
+        )
+        XCTAssertEqual(
+            commit.formattedBody,
+            "Line one line two.\n\nNext line continues."
+        )
+        XCTAssertEqual(CommitInfo.formatBodyForTooltip(""), "")
+    }
+
+    func testFormatBodyForTooltipPreservesListsTrailersFencesAndHeadings() {
+        // Unpunctuated unordered and ordered lists
+        let lists = """
+        Summary of changes
+        - adds X
+        - fixes Y that wraps onto
+          a second line
+        * star item
+        1. first item
+        2) second item
+        """
+        XCTAssertEqual(
+            CommitInfo.formatBodyForTooltip(lists),
+            """
+            Summary of changes
+            - adds X
+            - fixes Y that wraps onto a second line
+            * star item
+            1. first item
+            2) second item
+            """
+        )
+
+        // Git trailers
+        let trailers = """
+        Bug: 12345
+        Change-Id: I1a2b3c4d
+        Signed-off-by: Alice <alice@example.com>
+        """
+        XCTAssertEqual(CommitInfo.formatBodyForTooltip(trailers), trailers)
+
+        // Fenced code blocks, blockquotes, headings, and trailing spaces before newline
+        let structured = """
+        ## Overview
+        Line with trailing space \ncontinues here
+        > Quote line 1
+        > Quote line 2
+        ```swift
+        let x = 1
+        let y = 2
+        ```
+        After fence
+        wraps normally.
+        """
+        XCTAssertEqual(
+            CommitInfo.formatBodyForTooltip(structured),
+            """
+            ## Overview
+            Line with trailing space continues here
+            > Quote line 1
+            > Quote line 2
+            ```swift
+            let x = 1
+            let y = 2
+            ```
+            After fence wraps normally.
+            """
+        )
+
+        // Indented code blocks (4 spaces or tab) are preserved
+        let indentedCode = """
+        Repro:
+
+            $ swift build
+            error in Foo
+            make test
+        """
+        XCTAssertEqual(CommitInfo.formatBodyForTooltip(indentedCode), indentedCode)
+
+        // Inline triple-backticks do not open a fence; tilde fences and shorter closing fences work;
+        // lowercase word: and non-list markers (-1, *emphasis*, 1.2.3) still unwrap
+        let edgeCases = """
+        ```foo``` is deprecated
+        and replaced by bar
+        ~~~
+        line 1
+        line 2
+        ~~~
+        changes the behaviour of the
+        parser: it now supports
+        -1 offset and
+        *emphasis* text in
+        1.2.3 release.
+        """
+        XCTAssertEqual(
+            CommitInfo.formatBodyForTooltip(edgeCases),
+            """
+            ```foo``` is deprecated and replaced by bar
+            ~~~
+            line 1
+            line 2
+            ~~~
+            changes the behaviour of the parser: it now supports -1 offset and *emphasis* text in 1.2.3 release.
+            """
+        )
+    }
 }

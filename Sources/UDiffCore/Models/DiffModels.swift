@@ -184,6 +184,205 @@ public struct CommitInfo: Identifiable, Hashable, Codable, Sendable {
         return "\(subject)\n\n\(body)"
     }
 
+    public var formattedBody: String {
+        Self.formatBodyForTooltip(body)
+    }
+
+    /// Formats a raw commit body for display in a wrapping tooltip:
+    /// - Preserves any `\n` preceded by a punctuation or non-alphanumeric character.
+    /// - Preserves runs of multiple consecutive `\n`s (paragraph breaks) and blank lines.
+    /// - Preserves structural boundaries: list items, git trailers (`Key: value`), fenced code
+    ///   blocks, blockquotes, and Markdown headings.
+    /// - Otherwise unwraps a single `\n` preceded by an alphanumeric character into a single space.
+    public static func formatBodyForTooltip(_ raw: String) -> String {
+        let normalized = raw
+            .replacingOccurrences(of: "\r\n", with: "\n")
+            .replacingOccurrences(of: "\r", with: "\n")
+
+        guard !normalized.isEmpty else { return "" }
+
+        var result = ""
+        result.reserveCapacity(normalized.count)
+
+        var inFencedCodeBlock = false
+        var fenceChar: Character? = nil
+        var fenceLength = 0
+
+        var lineStart = normalized.startIndex
+        while lineStart < normalized.endIndex {
+            let lineEnd = normalized[lineStart...].firstIndex(of: "\n") ?? normalized.endIndex
+            let currentLine = normalized[lineStart..<lineEnd]
+
+            var nextLineStart = lineEnd
+            var newlineCount = 0
+            while nextLineStart < normalized.endIndex && normalized[nextLineStart] == "\n" {
+                newlineCount += 1
+                nextLineStart = normalized.index(after: nextLineStart)
+            }
+
+            let wasInFence = inFencedCodeBlock
+            if let fence = parseCodeFence(currentLine) {
+                if !inFencedCodeBlock {
+                    inFencedCodeBlock = true
+                    fenceChar = fence.char
+                    fenceLength = fence.length
+                } else if fence.isClosingCandidate && fence.char == fenceChar && fence.length >= fenceLength {
+                    inFencedCodeBlock = false
+                    fenceChar = nil
+                    fenceLength = 0
+                }
+            }
+
+            var shouldUnwrap = false
+            var trimmedNextLineStart = nextLineStart
+            if !wasInFence && !inFencedCodeBlock && newlineCount == 1 && nextLineStart < normalized.endIndex {
+                let nextLineEnd = normalized[nextLineStart...].firstIndex(of: "\n") ?? normalized.endIndex
+                let nextLine = normalized[nextLineStart..<nextLineEnd]
+
+                var contentStart = nextLineStart
+                while contentStart < nextLineEnd && (normalized[contentStart] == " " || normalized[contentStart] == "\t") {
+                    contentStart = normalized.index(after: contentStart)
+                }
+                let nextLineHasContent = contentStart < nextLineEnd
+
+                let currentLineTrimmed = trimTrailingHorizontalWhitespace(currentLine)
+                let currentIsIndentedCode = isIndentedCodeLine(currentLine)
+                let nextIsIndentedCode = isIndentedCodeLine(nextLine) && !startsWithListMarker(currentLine)
+
+                if nextLineHasContent,
+                   let prev = currentLineTrimmed.last,
+                   (prev.isLetter || prev.isNumber),
+                   !currentIsIndentedCode,
+                   !nextIsIndentedCode,
+                   !isMarkdownHeading(currentLine),
+                   !startsWithStructuralPrefix(nextLine) {
+                    shouldUnwrap = true
+                    trimmedNextLineStart = contentStart
+                }
+            }
+
+            if shouldUnwrap {
+                result.append(contentsOf: trimTrailingHorizontalWhitespace(currentLine))
+                result.append(" ")
+                lineStart = trimmedNextLineStart
+            } else {
+                result.append(contentsOf: currentLine)
+                if newlineCount > 0 {
+                    result.append(contentsOf: normalized[lineEnd..<nextLineStart])
+                }
+                lineStart = nextLineStart
+            }
+        }
+
+        return result
+    }
+
+    private static func trimTrailingHorizontalWhitespace(_ line: Substring) -> Substring {
+        var end = line.endIndex
+        while end > line.startIndex {
+            let prev = line.index(before: end)
+            if line[prev] == " " || line[prev] == "\t" {
+                end = prev
+            } else {
+                break
+            }
+        }
+        return line[..<end]
+    }
+
+    private static func isIndentedCodeLine(_ line: Substring) -> Bool {
+        if line.first == "\t" {
+            return true
+        }
+        return line.prefix(while: { $0 == " " }).count >= 4
+    }
+
+    private static func parseCodeFence(_ line: Substring) -> (char: Character, length: Int, isClosingCandidate: Bool)? {
+        // CommonMark: code fences allow at most 3 leading spaces (not tabs or >=4 spaces)
+        let leadingSpaces = line.prefix(while: { $0 == " " })
+        guard leadingSpaces.count <= 3 else { return nil }
+        let trimmed = line[leadingSpaces.endIndex...]
+        guard let first = trimmed.first, first == "`" || first == "~" else { return nil }
+        let fenceChars = trimmed.prefix(while: { $0 == first })
+        guard fenceChars.count >= 3 else { return nil }
+        let rest = trimmed[fenceChars.endIndex...]
+        // CommonMark: backtick fence info strings cannot contain backticks (avoids inline ```foo```)
+        if first == "`" && rest.contains("`") {
+            return nil
+        }
+        let isClosingCandidate = rest.allSatisfy { $0 == " " || $0 == "\t" }
+        return (first, fenceChars.count, isClosingCandidate)
+    }
+
+    private static func isMarkdownHeading(_ line: Substring) -> Bool {
+        let trimmed = line.drop(while: { $0 == " " || $0 == "\t" })
+        let hashes = trimmed.prefix(while: { $0 == "#" })
+        guard (1...6).contains(hashes.count) else { return false }
+        let afterHashes = trimmed[hashes.endIndex...]
+        guard let next = afterHashes.first else { return false }
+        return next == " " || next == "\t"
+    }
+
+    private static func startsWithListMarker(_ line: Substring) -> Bool {
+        let trimmed = line.drop(while: { $0 == " " || $0 == "\t" })
+        guard let first = trimmed.first else { return false }
+
+        // Unordered list marker (-, *, +, • followed by space/tab)
+        if first == "-" || first == "*" || first == "+" || first == "•" {
+            let afterMarker = trimmed.index(after: trimmed.startIndex)
+            if afterMarker < trimmed.endIndex && (trimmed[afterMarker] == " " || trimmed[afterMarker] == "\t") {
+                return true
+            }
+        }
+        // Ordered list marker (e.g. "1. ", "2) ")
+        if first.isASCII && first.isNumber {
+            let digitsEnd = trimmed.firstIndex(where: { !($0.isASCII && $0.isNumber) }) ?? trimmed.endIndex
+            if digitsEnd < trimmed.endIndex && (trimmed[digitsEnd] == "." || trimmed[digitsEnd] == ")") {
+                let afterPunct = trimmed.index(after: digitsEnd)
+                if afterPunct < trimmed.endIndex && (trimmed[afterPunct] == " " || trimmed[afterPunct] == "\t") {
+                    return true
+                }
+            }
+        }
+        return false
+    }
+
+    private static func startsWithStructuralPrefix(_ line: Substring) -> Bool {
+        if startsWithGitTrailer(line) || startsWithListMarker(line) {
+            return true
+        }
+        if parseCodeFence(line) != nil {
+            return true
+        }
+        let trimmed = line.drop(while: { $0 == " " || $0 == "\t" })
+        guard let first = trimmed.first else { return false }
+        // Blockquote
+        if first == ">" {
+            return true
+        }
+        // Markdown heading
+        if isMarkdownHeading(trimmed) {
+            return true
+        }
+        return false
+    }
+
+    private static func startsWithGitTrailer(_ line: Substring) -> Bool {
+        guard let first = line.first, first.isASCII && first.isUppercase else { return false }
+        var idx = line.index(after: line.startIndex)
+        while idx < line.endIndex {
+            let ch = line[idx]
+            if ch.isASCII && (ch.isLetter || ch.isNumber || ch == "-") {
+                idx = line.index(after: idx)
+            } else {
+                break
+            }
+        }
+        guard idx < line.endIndex && line[idx] == ":" else { return false }
+        let afterColon = line.index(after: idx)
+        return afterColon < line.endIndex && (line[afterColon] == " " || line[afterColon] == "\t")
+    }
+
     public init(
         id: String,
         shortHash: String,

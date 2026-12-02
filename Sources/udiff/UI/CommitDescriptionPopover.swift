@@ -78,7 +78,7 @@ private struct CommitDescriptionCardView: View {
     }
 
     private var bodyText: some View {
-        Text(commit.body)
+        Text(commit.formattedBody)
             .font(.system(size: 12))
             .foregroundStyle(.primary.opacity(0.9))
             .lineSpacing(2.5)
