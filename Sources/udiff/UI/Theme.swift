@@ -5,7 +5,9 @@ import UDiffCore
 enum UDiffTheme {
     // MARK: - Dynamic AppKit Colors
 
-    static let addedLineBg = NSColor(name: nil) { appearance in
+    static let addedLineBg = addedIntralineBg
+
+    static let modifiedAddedLineBg = NSColor(name: nil) { appearance in
         appearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
             ? NSColor(red: 0.10, green: 0.24, blue: 0.14, alpha: 0.65)
             : NSColor(red: 0.87, green: 0.98, blue: 0.89, alpha: 1.0)
@@ -17,7 +19,9 @@ enum UDiffTheme {
             : NSColor(red: 0.66, green: 0.93, blue: 0.72, alpha: 1.0)
     }
 
-    static let deletedLineBg = NSColor(name: nil) { appearance in
+    static let deletedLineBg = deletedIntralineBg
+
+    static let modifiedDeletedLineBg = NSColor(name: nil) { appearance in
         appearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
             ? NSColor(red: 0.30, green: 0.11, blue: 0.13, alpha: 0.65)
             : NSColor(red: 0.99, green: 0.89, blue: 0.90, alpha: 1.0)
@@ -27,6 +31,18 @@ enum UDiffTheme {
         appearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
             ? NSColor(red: 0.54, green: 0.18, blue: 0.21, alpha: 0.75)
             : NSColor(red: 0.97, green: 0.72, blue: 0.74, alpha: 1.0)
+    }
+
+    static func paneBackground(for kind: RowKind, side: DiffSide) -> NSColor? {
+        switch (kind, side) {
+        case (.deleted, .old): return deletedLineBg
+        case (.modified, .old): return modifiedDeletedLineBg
+        case (.added, .old): return emptyPaneBg
+        case (.added, .new): return addedLineBg
+        case (.modified, .new): return modifiedAddedLineBg
+        case (.deleted, .new): return emptyPaneBg
+        case (.unchanged, _), (.unloadedGap, _): return nil
+        }
     }
 
     static let emptyPaneBg = NSColor(name: nil) { appearance in

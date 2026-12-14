@@ -338,19 +338,11 @@ private struct DiffRowView: View {
     }
 
     private var oldBackground: Color {
-        switch row.kind {
-        case .deleted, .modified: return Color(nsColor: UDiffTheme.deletedLineBg)
-        case .added: return Color(nsColor: UDiffTheme.emptyPaneBg)
-        case .unchanged, .unloadedGap: return .clear
-        }
+        UDiffTheme.paneBackground(for: row.kind, side: .old).map(Color.init(nsColor:)) ?? .clear
     }
 
     private var newBackground: Color {
-        switch row.kind {
-        case .added, .modified: return Color(nsColor: UDiffTheme.addedLineBg)
-        case .deleted: return Color(nsColor: UDiffTheme.emptyPaneBg)
-        case .unchanged, .unloadedGap: return .clear
-        }
+        UDiffTheme.paneBackground(for: row.kind, side: .new).map(Color.init(nsColor:)) ?? .clear
     }
 
     @ViewBuilder

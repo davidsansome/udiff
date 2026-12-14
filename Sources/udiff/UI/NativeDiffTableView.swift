@@ -2418,20 +2418,8 @@ final class CodeRowCellView: NSView {
         ctx.fill(cardRect)
 
         // Pane backgrounds
-        let oldBg: NSColor? = {
-            switch row.kind {
-            case .deleted, .modified: return UDiffTheme.deletedLineBg
-            case .added: return UDiffTheme.emptyPaneBg
-            default: return nil
-            }
-        }()
-        let newBg: NSColor? = {
-            switch row.kind {
-            case .added, .modified: return UDiffTheme.addedLineBg
-            case .deleted: return UDiffTheme.emptyPaneBg
-            default: return nil
-            }
-        }()
+        let oldBg = UDiffTheme.paneBackground(for: row.kind, side: .old)
+        let newBg = UDiffTheme.paneBackground(for: row.kind, side: .new)
 
         if let oldBg {
             ctx.setFillColor(oldBg.cgColor)
