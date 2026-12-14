@@ -1621,4 +1621,96 @@ final class UDiffCoreTests: XCTestCase {
         XCTAssertEqual(rightHit?.side, .new)
         XCTAssertEqual(rightHit?.column, 10)
     }
+
+    func testStickyFileHeaderStateLifecycleAndPushOff() {
+        let sections = [
+            StickyFileSection(fileID: "file-a", headerMinY: 14, headerHeight: 36, stickyEndY: 250),
+            StickyFileSection(fileID: "file-b", headerMinY: 272, headerHeight: 36, stickyEndY: 500),
+        ]
+
+        // Above first header (including rubber-band overscroll and exact flush position) -> not pinned
+        XCTAssertNil(StickyFileHeaderLayout.state(forScrollTopY: -20, sections: sections))
+        XCTAssertNil(StickyFileHeaderLayout.state(forScrollTopY: 0, sections: sections))
+        XCTAssertNil(StickyFileHeaderLayout.state(forScrollTopY: 14, sections: sections))
+
+        // Just past header top: pinned at yOffset 0, shadow fading in (4/8 = 0.5)
+        let fadingIn = StickyFileHeaderLayout.state(forScrollTopY: 18, sections: sections)
+        XCTAssertEqual(fadingIn?.fileID, "file-a")
+        XCTAssertEqual(fadingIn?.yOffset ?? -1, 0, accuracy: 0.0001)
+        XCTAssertEqual(fadingIn?.visibleHeight ?? -1, 36, accuracy: 0.0001)
+        XCTAssertEqual(fadingIn?.shadowProgress ?? -1, 0.5, accuracy: 0.0001)
+
+        // Deep inside first file: pinned flush with full shadow
+        let pinned = StickyFileHeaderLayout.state(forScrollTopY: 100, sections: sections)
+        XCTAssertEqual(pinned?.fileID, "file-a")
+        XCTAssertEqual(pinned?.yOffset ?? -1, 0, accuracy: 0.0001)
+        XCTAssertEqual(pinned?.shadowProgress ?? -1, 1.0, accuracy: 0.0001)
+
+        // Approaching end of first file (remainingBelowHeader = 250 - (210 + 36) = 4 -> shadow 0.5)
+        let fadingOut = StickyFileHeaderLayout.state(forScrollTopY: 210, sections: sections)
+        XCTAssertEqual(fadingOut?.fileID, "file-a")
+        XCTAssertEqual(fadingOut?.yOffset ?? -1, 0, accuracy: 0.0001)
+        XCTAssertEqual(fadingOut?.shadowProgress ?? -1, 0.5, accuracy: 0.0001)
+
+        // Pushing off at end of first file (stickyEndY - headerHeight = 214; at 224, yOffset = -10)
+        let pushingOff = StickyFileHeaderLayout.state(forScrollTopY: 224, sections: sections)
+        XCTAssertEqual(pushingOff?.fileID, "file-a")
+        XCTAssertEqual(pushingOff?.yOffset ?? 0, -10, accuracy: 0.0001)
+        XCTAssertEqual(pushingOff?.visibleHeight ?? -1, 26, accuracy: 0.0001)
+        XCTAssertEqual(pushingOff?.shadowProgress ?? -1, 0, accuracy: 0.0001)
+
+        // Completely past first file (in footer/spacer gap before file-b) -> hidden
+        XCTAssertNil(StickyFileHeaderLayout.state(forScrollTopY: 250, sections: sections))
+        XCTAssertNil(StickyFileHeaderLayout.state(forScrollTopY: 265, sections: sections))
+        XCTAssertNil(StickyFileHeaderLayout.state(forScrollTopY: 272, sections: sections))
+
+        // Inside second file -> pins file-b
+        let secondPinned = StickyFileHeaderLayout.state(forScrollTopY: 310, sections: sections)
+        XCTAssertEqual(secondPinned?.fileID, "file-b")
+        XCTAssertEqual(secondPinned?.yOffset ?? -1, 0, accuracy: 0.0001)
+        XCTAssertEqual(secondPinned?.shadowProgress ?? -1, 1.0, accuracy: 0.0001)
+
+        // Past last file -> hidden
+        XCTAssertNil(StickyFileHeaderLayout.state(forScrollTopY: 500, sections: sections))
+        XCTAssertNil(StickyFileHeaderLayout.state(forScrollTopY: 600, sections: sections))
+    }
+
+    func testStickyFileHeaderCenteredScrollAccountsForPinnedHeader() {
+        // Row hidden directly behind the 36pt sticky header MUST trigger a scroll
+        let behindHeader = StickyFileHeaderLayout.centeredScrollY(
+            forRowMinY: 205,
+            rowMaxY: 223,
+            visibleMinY: 200,
+            visibleHeight: 600,
+            stickyHeaderHeight: 36
+        )
+        XCTAssertNotNil(behindHeader)
+        // Row midY = 214; unobstructed center is 36 + (600 - 36)/2 = 318 -> targetY = 214 - 318 = -104
+        XCTAssertEqual(behindHeader ?? 0, -104, accuracy: 0.0001)
+
+        // Row comfortably in the middle of the unobstructed viewport -> no scroll needed
+        let alreadyComfortable = StickyFileHeaderLayout.centeredScrollY(
+            forRowMinY: 450,
+            rowMaxY: 468,
+            visibleMinY: 200,
+            visibleHeight: 600,
+            stickyHeaderHeight: 36
+        )
+        XCTAssertNil(alreadyComfortable)
+
+        // Short viewport (120pt): row placed at top of viewport is behind 36pt header -> centers below header
+        let shortViewport = StickyFileHeaderLayout.centeredScrollY(
+            forRowMinY: 510,
+            rowMaxY: 528,
+            visibleMinY: 500,
+            visibleHeight: 120,
+            stickyHeaderHeight: 36
+        )
+        XCTAssertNotNil(shortViewport)
+        if let targetY = shortViewport {
+            // Row midY (519) should land at targetY + 36 + (120 - 36)/2 = targetY + 78
+            XCTAssertEqual(519 - targetY, 78, accuracy: 0.0001)
+            XCTAssertGreaterThan(510 - targetY, 36)
+        }
+    }
 }

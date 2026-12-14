@@ -20,6 +20,8 @@ enum FlatDiffRow {
 
 private let kCardHorizontalInset: CGFloat = 10.0
 private let kCardCornerRadius: CGFloat = 8.0
+private let kFileHeaderHeight: CGFloat = 36.0
+private let kStickyShadowHeight: CGFloat = 8.0
 private let kCommentFormRowHeight: CGFloat = 148.0
 private let kCodeGutterWidth: CGFloat = 48.0
 private let kCodeTextLeftPadding: CGFloat = 4.0
@@ -145,9 +147,125 @@ private final class DiffScrollView: NSScrollView {
     }
 }
 
+private final class StickyHeaderShadowView: NSView {
+    override var isFlipped: Bool { true }
+
+    override func hitTest(_ point: NSPoint) -> NSView? {
+        nil
+    }
+
+    override func draw(_ dirtyRect: NSRect) {
+        guard let ctx = NSGraphicsContext.current?.cgContext, bounds.height > 0, bounds.width > 0 else { return }
+        let isDark = effectiveAppearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
+        let topAlpha: CGFloat = isDark ? 0.30 : 0.11
+        let colors = [
+            NSColor.black.withAlphaComponent(topAlpha).cgColor,
+            NSColor.black.withAlphaComponent(0.0).cgColor
+        ] as CFArray
+        guard let gradient = CGGradient(
+            colorsSpace: CGColorSpaceCreateDeviceRGB(),
+            colors: colors,
+            locations: [0.0, 1.0]
+        ) else { return }
+        ctx.drawLinearGradient(
+            gradient,
+            start: CGPoint(x: 0, y: 0),
+            end: CGPoint(x: 0, y: bounds.height),
+            options: []
+        )
+    }
+}
+
+private final class StickyFileHeaderOverlayView: NSView {
+    override var isFlipped: Bool { true }
+
+    weak var targetScrollView: NSScrollView?
+    private var headerHostingView: NSHostingView<FileHeaderRowView>?
+    private let shadowView = StickyHeaderShadowView()
+    private var currentHeaderHeight: CGFloat = kFileHeaderHeight
+    private var currentYOffset: CGFloat = 0
+
+    override init(frame frameRect: NSRect) {
+        super.init(frame: frameRect)
+        wantsLayer = true
+        clipsToBounds = true
+        isHidden = true
+        shadowView.isHidden = true
+        addSubview(shadowView)
+    }
+
+    @available(*, unavailable)
+    required init?(coder: NSCoder) {
+        fatalError("init(coder:) has not been implemented")
+    }
+
+    override func hitTest(_ point: NSPoint) -> NSView? {
+        guard !isHidden, let headerHostingView, !headerHostingView.isHidden else { return nil }
+        let localPoint = convert(point, from: superview)
+        guard bounds.contains(localPoint), headerHostingView.frame.contains(localPoint) else { return nil }
+        return super.hitTest(point)
+    }
+
+    override func scrollWheel(with event: NSEvent) {
+        if let targetScrollView {
+            targetScrollView.scrollWheel(with: event)
+        } else {
+            super.scrollWheel(with: event)
+        }
+    }
+
+    override func layout() {
+        super.layout()
+        layoutSubviewsForCurrentState()
+    }
+
+    func apply(state: StickyFileHeaderState?, makeRootView: (() -> FileHeaderRowView)?) {
+        guard let state else {
+            isHidden = true
+            shadowView.isHidden = true
+            return
+        }
+
+        if let makeRootView {
+            let rootView = makeRootView()
+            if let existing = headerHostingView {
+                existing.rootView = rootView
+            } else {
+                let host = NSHostingView(rootView: rootView)
+                addSubview(host, positioned: .above, relativeTo: shadowView)
+                headerHostingView = host
+            }
+        }
+
+        currentHeaderHeight = state.headerHeight
+        currentYOffset = state.yOffset
+        isHidden = false
+        shadowView.alphaValue = state.shadowProgress
+        shadowView.isHidden = state.shadowProgress <= 0.001
+        layoutSubviewsForCurrentState()
+    }
+
+    private func layoutSubviewsForCurrentState() {
+        let width = bounds.width
+        headerHostingView?.frame = NSRect(
+            x: 0,
+            y: currentYOffset,
+            width: width,
+            height: currentHeaderHeight
+        )
+        shadowView.frame = NSRect(
+            x: kCardHorizontalInset,
+            y: currentYOffset + currentHeaderHeight,
+            width: max(0, width - kCardHorizontalInset * 2),
+            height: kStickyShadowHeight
+        )
+    }
+}
+
 final class DiffScrollContainerView: NSView {
     fileprivate let scrollView: DiffScrollView
     fileprivate let horizontalScroller: OverlayAwareScroller
+    fileprivate let stickyHeaderOverlay: StickyFileHeaderOverlayView
 
     private var isPointerOverScroller = false
     private var lastVerticalScrollerHidden: Bool?
@@ -158,6 +276,7 @@ final class DiffScrollContainerView: NSView {
         self.scrollView = DiffScrollView()
         // Initialize with width > height so AppKit configures NSScroller as horizontal
         self.horizontalScroller = OverlayAwareScroller(frame: NSRect(x: 0, y: 0, width: 200, height: 15))
+        self.stickyHeaderOverlay = StickyFileHeaderOverlayView()
         super.init(frame: frameRect)
 
         scrollView.hasVerticalScroller = true
@@ -182,7 +301,10 @@ final class DiffScrollContainerView: NSView {
             self?.scheduleOverlayScrollerFade(delay: 0.8)
         }
 
+        stickyHeaderOverlay.targetScrollView = scrollView
+
         addSubview(scrollView)
+        addSubview(stickyHeaderOverlay)
         addSubview(horizontalScroller)
 
         scrollerStyleObserver = NotificationCenter.default.addObserver(
@@ -242,6 +364,24 @@ final class DiffScrollContainerView: NSView {
                 width: max(0, bounds.width - rightInset),
                 height: scrollerHeight
             )
+        }
+        updateStickyHeaderOverlayFrame()
+    }
+
+    func updateStickyHeaderOverlayFrame() {
+        let contentFrameInContainer = convert(scrollView.contentView.frame, from: scrollView)
+        let topInset = scrollView.contentInsets.top
+        let availableHeight = max(0, contentFrameInContainer.height - topInset)
+        let overlayHeight = min(kFileHeaderHeight + kStickyShadowHeight, availableHeight)
+        let topY = contentFrameInContainer.maxY - topInset
+        let targetFrame = NSRect(
+            x: contentFrameInContainer.minX,
+            y: topY - overlayHeight,
+            width: contentFrameInContainer.width,
+            height: overlayHeight
+        )
+        if stickyHeaderOverlay.frame != targetFrame {
+            stickyHeaderOverlay.frame = targetFrame
         }
     }
 
@@ -425,6 +565,11 @@ struct NativeDiffTableView: NSViewRepresentable {
         private var fileStartRowIndex: [String: Int] = [:]
         private var fileCodeRowRange: [String: ClosedRange<Int>] = [:]
         private var fileYRange: [(fileID: String, minY: CGFloat, maxY: CGFloat)] = []
+        private var fileRowSpans: [(file: FileDiff, headerRow: Int, footerRow: Int)] = []
+        private var fileByID: [String: FileDiff] = [:]
+        private var stickyFileSections: [StickyFileSection] = []
+        private var currentStickyState: StickyFileHeaderState?
+        private var currentStickyFileID: String?
         private var fontSize: CGFloat = 11.0
         private var contextLines: Int = 6
 
@@ -539,6 +684,7 @@ struct NativeDiffTableView: NSViewRepresentable {
             ) { [weak self] _ in
                 MainActor.assumeIsolated {
                     self?.updateHorizontalMetrics()
+                    self?.updateStickyHeader(forceContentRefresh: false)
                 }
             }
             windowKeyObserver = NotificationCenter.default.addObserver(
@@ -634,8 +780,10 @@ struct NativeDiffTableView: NSViewRepresentable {
                     }
                     tableView?.reloadData()
                     tableView?.layoutSubtreeIfNeeded()
+                    rebuildStickyFileSections()
                     updateHorizontalMetrics()
                     scrollToTop()
+                    updateStickyHeader(forceContentRefresh: true)
                 } else {
                     rebuildFlatRows()
                     recomputeMaxCodeContentWidth()
@@ -646,6 +794,7 @@ struct NativeDiffTableView: NSViewRepresentable {
                     }
                     tableView?.reloadData()
                     tableView?.layoutSubtreeIfNeeded()
+                    rebuildStickyFileSections()
                     updateHorizontalMetrics()
                     if let scrollView {
                         let clipView = scrollView.contentView
@@ -655,6 +804,7 @@ struct NativeDiffTableView: NSViewRepresentable {
                             scrollView.reflectScrolledClipView(clipView)
                         }
                     }
+                    updateStickyHeader(forceContentRefresh: true)
                 }
             } else {
                 if highlightsChanged {
@@ -830,6 +980,8 @@ struct NativeDiffTableView: NSViewRepresentable {
             var startMap: [String: Int] = [:]
             var codeRangeMap: [String: ClosedRange<Int>] = [:]
             var ranges: [(String, CGFloat, CGFloat)] = []
+            var spans: [(file: FileDiff, headerRow: Int, footerRow: Int)] = []
+            var filesByID: [String: FileDiff] = [:]
             var maxExpandedLen = 0
             var maxNonASCIIEstCols = 0
             var nonASCIICandidates: [String] = []
@@ -866,7 +1018,7 @@ struct NativeDiffTableView: NSViewRepresentable {
 
             // Top canvas margin
             rows.append(.fileSpacer)
-            currentY += 12
+            currentY += 14
 
             for (fileIndex, file) in session.document.files.enumerated() {
                 if fileIndex > 0 {
@@ -875,9 +1027,11 @@ struct NativeDiffTableView: NSViewRepresentable {
                 }
 
                 let fileStartY = currentY
-                startMap[file.id] = rows.count
+                let headerRowIdx = rows.count
+                startMap[file.id] = headerRowIdx
+                filesByID[file.id] = file
                 rows.append(.fileHeader(file))
-                currentY += 36
+                currentY += kFileHeaderHeight
 
                 var firstCodeRow: Int?
                 var lastCodeRow: Int?
@@ -941,9 +1095,11 @@ struct NativeDiffTableView: NSViewRepresentable {
                 }
 
                 // Rounded bottom cap for the file card
+                let footerRowIdx = rows.count
                 rows.append(.fileCardFooter)
                 currentY += 8
 
+                spans.append((file: file, headerRow: headerRowIdx, footerRow: footerRowIdx))
                 ranges.append((file.id, fileStartY, currentY))
             }
 
@@ -953,8 +1109,62 @@ struct NativeDiffTableView: NSViewRepresentable {
             self.fileStartRowIndex = startMap
             self.fileCodeRowRange = codeRangeMap
             self.fileYRange = ranges
+            self.fileRowSpans = spans
+            self.fileByID = filesByID
             self.maxExpandedUTF16Length = maxExpandedLen
             self.nonASCIICandidateLines = nonASCIICandidates
+        }
+
+        private func rebuildStickyFileSections() {
+            guard let tableView else {
+                stickyFileSections = []
+                return
+            }
+            stickyFileSections = fileRowSpans.compactMap { span in
+                guard span.headerRow < flatRows.count, span.footerRow < flatRows.count else { return nil }
+                let headerRect = tableView.rect(ofRow: span.headerRow)
+                let footerRect = tableView.rect(ofRow: span.footerRow)
+                return StickyFileSection(
+                    fileID: span.file.id,
+                    headerMinY: headerRect.minY,
+                    headerHeight: headerRect.height,
+                    stickyEndY: footerRect.minY
+                )
+            }
+        }
+
+        private func updateStickyHeader(forceContentRefresh: Bool) {
+            guard let scrollView, let containerView else { return }
+            containerView.updateStickyHeaderOverlayFrame()
+
+            let scrollTopY = scrollView.contentView.bounds.minY + scrollView.contentInsets.top
+            let state = StickyFileHeaderLayout.state(
+                forScrollTopY: scrollTopY,
+                sections: stickyFileSections
+            )
+            currentStickyState = state
+
+            guard let state, let file = fileByID[state.fileID] else {
+                currentStickyFileID = nil
+                containerView.stickyHeaderOverlay.apply(state: nil, makeRootView: nil)
+                return
+            }
+
+            let needsContentRefresh = forceContentRefresh || currentStickyFileID != state.fileID
+            currentStickyFileID = state.fileID
+            let makeRootView: (() -> FileHeaderRowView)? = needsContentRefresh ? { [weak self] in
+                FileHeaderRowView(
+                    file: file,
+                    onExpandAll: { [weak self] in
+                        guard let self else { return }
+                        self.session.expandAllInFile(file, contextLines: self.contextLines)
+                    },
+                    onCollapseAll: { [weak self] in
+                        self?.session.collapseAllInFile(file)
+                    }
+                )
+            } : nil
+            containerView.stickyHeaderOverlay.apply(state: state, makeRootView: makeRootView)
         }
 
         // MARK: - Find in Diff
@@ -1106,7 +1316,13 @@ struct NativeDiffTableView: NSViewRepresentable {
 
         private func topVisibleRowIndex() -> Int {
             guard let tableView else { return 0 }
-            let range = tableView.rows(in: tableView.visibleRect)
+            var visible = tableView.visibleRect
+            let stickyInset = currentStickyState?.visibleHeight ?? 0
+            if stickyInset > 0, visible.height > stickyInset {
+                visible.origin.y += stickyInset
+                visible.size.height -= stickyInset
+            }
+            let range = tableView.rows(in: visible)
             return range.location == NSNotFound ? 0 : range.location
         }
 
@@ -1116,13 +1332,16 @@ struct NativeDiffTableView: NSViewRepresentable {
             let clipView = scrollView.contentView
             let visRect = clipView.bounds
 
-            // Only scroll if the row is outside the comfortable middle band of the viewport
-            let margin = min(visRect.height * 0.18, 90)
-            if rowRect.minY >= visRect.minY + margin && rowRect.maxY <= visRect.maxY - margin {
+            guard let targetY = StickyFileHeaderLayout.centeredScrollY(
+                forRowMinY: rowRect.minY,
+                rowMaxY: rowRect.maxY,
+                visibleMinY: visRect.minY,
+                visibleHeight: visRect.height,
+                stickyHeaderHeight: kFileHeaderHeight
+            ) else {
                 return
             }
 
-            let targetY = rowRect.midY - visRect.height / 2.0
             let constrained = clipView.constrainBoundsRect(NSRect(origin: NSPoint(x: 0, y: targetY), size: visRect.size)).origin
 
             scrollAnimationGeneration += 1
@@ -1136,6 +1355,7 @@ struct NativeDiffTableView: NSViewRepresentable {
                 Task { @MainActor in
                     guard self.scrollAnimationGeneration == generation else { return }
                     self.isProgrammaticScroll = false
+                    self.updateStickyHeader(forceContentRefresh: false)
                 }
             }
         }
@@ -1399,7 +1619,8 @@ struct NativeDiffTableView: NSViewRepresentable {
             guard let scrollView else { return }
             let clipPt = scrollView.contentView.convert(windowPoint, from: nil)
             let vis = scrollView.contentView.bounds
-            let needsScroll = clipPt.y < vis.minY || clipPt.y > vis.maxY
+            let topThreshold = vis.minY + (currentStickyState?.visibleHeight ?? 0)
+            let needsScroll = clipPt.y < topThreshold || clipPt.y > vis.maxY
             if needsScroll {
                 if autoscrollTimer == nil {
                     autoscrollTimer = Timer.scheduledTimer(withTimeInterval: 1.0 / 60.0, repeats: true) { [weak self] _ in
@@ -1421,9 +1642,10 @@ struct NativeDiffTableView: NSViewRepresentable {
             let clipView = scrollView.contentView
             let clipPt = clipView.convert(lastDragWindowPoint, from: nil)
             let vis = clipView.bounds
+            let topThreshold = vis.minY + (currentStickyState?.visibleHeight ?? 0)
             var deltaY: CGFloat = 0
-            if clipPt.y < vis.minY {
-                deltaY = max(-24, (clipPt.y - vis.minY) * 0.35)
+            if clipPt.y < topThreshold {
+                deltaY = max(-24, (clipPt.y - topThreshold) * 0.35)
             } else if clipPt.y > vis.maxY {
                 deltaY = min(24, (clipPt.y - vis.maxY) * 0.35)
             }
@@ -1646,14 +1868,19 @@ struct NativeDiffTableView: NSViewRepresentable {
             let generation = scrollAnimationGeneration
             isProgrammaticScroll = true
             let rect = tableView.rect(ofRow: rowIdx)
+            let clipView = scrollView.contentView
+            let constrained = clipView.constrainBoundsRect(
+                NSRect(origin: NSPoint(x: 0, y: rect.minY), size: clipView.bounds.size)
+            ).origin
             NSAnimationContext.runAnimationGroup { ctx in
                 ctx.duration = 0.20
                 ctx.timingFunction = CAMediaTimingFunction(name: .easeInEaseOut)
-                scrollView.contentView.animator().setBoundsOrigin(NSPoint(x: 0, y: rect.minY))
+                clipView.animator().setBoundsOrigin(constrained)
             } completionHandler: {
                 Task { @MainActor in
                     guard self.scrollAnimationGeneration == generation else { return }
                     self.isProgrammaticScroll = false
+                    self.updateStickyHeader(forceContentRefresh: false)
                     if self.scrollToFileIDBinding.wrappedValue == id {
                         self.scrollToFileIDBinding.wrappedValue = nil
                     }
@@ -1662,6 +1889,8 @@ struct NativeDiffTableView: NSViewRepresentable {
         }
 
         private func handleScrollBoundsChanged() {
+            updateStickyHeader(forceContentRefresh: false)
+
             guard !isProgrammaticScroll, let scrollView else { return }
             let now = CFAbsoluteTimeGetCurrent()
             guard now - lastFocusCheckTime >= 0.08 else { return }
@@ -1696,7 +1925,7 @@ struct NativeDiffTableView: NSViewRepresentable {
         func tableView(_ tableView: NSTableView, heightOfRow row: Int) -> CGFloat {
             guard row < flatRows.count else { return 18 }
             switch flatRows[row] {
-            case .fileHeader: return 36
+            case .fileHeader: return kFileHeaderHeight
             case .binaryPlaceholder: return 44
             case .emptyPlaceholder: return 40
             case .codeRow: return ceil(fontSize * 1.55)
