@@ -130,6 +130,18 @@ public struct FileDiff: Identifiable, Sendable {
     public let rows: [SideBySideRow]
     public let addedCount: Int
     public let deletedCount: Int
+    public let imageDiff: ImageDiffData?
+
+    public var isImage: Bool {
+        imageDiff != nil
+    }
+
+    public var typeBadgeLabel: String {
+        if isImage {
+            return ImageDiffEngine.formatDisplayName(for: status == .deleted ? oldPath : newPath)
+        }
+        return language.displayName
+    }
 
     public var displayPath: String {
         if status == .deleted { return oldPath }
@@ -154,7 +166,8 @@ public struct FileDiff: Identifiable, Sendable {
         newLines: [String]?,
         rows: [SideBySideRow],
         addedCount: Int,
-        deletedCount: Int
+        deletedCount: Int,
+        imageDiff: ImageDiffData? = nil
     ) {
         self.id = "\(oldPath)->\(newPath)"
         self.oldPath = oldPath
@@ -166,6 +179,7 @@ public struct FileDiff: Identifiable, Sendable {
         self.rows = rows
         self.addedCount = addedCount
         self.deletedCount = deletedCount
+        self.imageDiff = imageDiff
     }
 }
 

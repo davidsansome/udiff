@@ -128,7 +128,23 @@ struct FileDiffSectionView: View {
             fileHeader
             Divider()
 
-            if file.status == .binary {
+            if let imageDiff = file.imageDiff {
+                ImageDiffCardContentView(
+                    file: file,
+                    imageDiff: imageDiff,
+                    mode: session.imageMode(for: file.id),
+                    compareShowsNew: session.isCompareShowingNew(for: file),
+                    onToggleCompareSide: { showNew in
+                        session.setCompareShowingNew(showNew, for: file.id)
+                    },
+                    includeCardChrome: false
+                )
+                .frame(height: ImageDiffLayout.rowHeight(
+                    for: imageDiff,
+                    mode: session.imageMode(for: file.id),
+                    cardWidth: 900
+                ))
+            } else if file.status == .binary {
                 HStack(spacing: 8) {
                     Image(systemName: "doc.zipper")
                         .foregroundStyle(.secondary)
@@ -204,7 +220,7 @@ struct FileDiffSectionView: View {
                 .truncationMode(.middle)
                 .textSelection(.enabled)
 
-            Text(file.language.displayName)
+            Text(file.typeBadgeLabel)
                 .font(.system(size: 10, weight: .medium))
                 .foregroundStyle(.secondary)
                 .padding(.horizontal, 6)
@@ -213,28 +229,43 @@ struct FileDiffSectionView: View {
 
             Spacer()
 
-            HStack(spacing: 6) {
-                Text("+\(file.addedCount)")
-                    .font(.system(size: 11, weight: .semibold, design: .monospaced))
-                    .foregroundStyle(.green)
-                Text("-\(file.deletedCount)")
-                    .font(.system(size: 11, weight: .semibold, design: .monospaced))
-                    .foregroundStyle(.red)
-            }
-
-            if file.hasFullSource || (file.status == .deleted && !file.rows.isEmpty) {
-                Divider().frame(height: 13)
-                Button("Expand All") {
-                    session.expandAllInFile(file, contextLines: contextLines)
+            if file.isImage {
+                Picker("Image diff mode", selection: Binding(
+                    get: { session.imageMode(for: file.id) },
+                    set: { session.setImageMode($0, for: file.id) }
+                )) {
+                    ForEach(ImageDiffMode.allCases) { mode in
+                        Text(mode.title).tag(mode)
+                    }
                 }
-                .buttonStyle(.borderless)
-                .font(.system(size: 11))
-
-                Button("Collapse") {
-                    session.collapseAllInFile(file)
+                .pickerStyle(.segmented)
+                .labelsHidden()
+                .controlSize(.small)
+                .fixedSize()
+            } else {
+                HStack(spacing: 6) {
+                    Text("+\(file.addedCount)")
+                        .font(.system(size: 11, weight: .semibold, design: .monospaced))
+                        .foregroundStyle(.green)
+                    Text("-\(file.deletedCount)")
+                        .font(.system(size: 11, weight: .semibold, design: .monospaced))
+                        .foregroundStyle(.red)
                 }
-                .buttonStyle(.borderless)
-                .font(.system(size: 11))
+
+                if file.hasFullSource || (file.status == .deleted && !file.rows.isEmpty) {
+                    Divider().frame(height: 13)
+                    Button("Expand All") {
+                        session.expandAllInFile(file, contextLines: contextLines)
+                    }
+                    .buttonStyle(.borderless)
+                    .font(.system(size: 11))
+
+                    Button("Collapse") {
+                        session.collapseAllInFile(file)
+                    }
+                    .buttonStyle(.borderless)
+                    .font(.system(size: 11))
+                }
             }
         }
         .padding(.horizontal, 12)

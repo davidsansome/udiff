@@ -45,17 +45,21 @@ public struct ParsedFilePatch: Equatable, Sendable {
     public let oldPath: String
     public let newPath: String
     public let status: FileChangeStatus
+    /// Preserves `.added`, `.deleted`, `.renamed`, or `.modified` even when `status == .binary`.
+    public let underlyingStatus: FileChangeStatus
     public let hunks: [ParsedHunk]
 
     public init(
         oldPath: String,
         newPath: String,
         status: FileChangeStatus,
+        underlyingStatus: FileChangeStatus? = nil,
         hunks: [ParsedHunk]
     ) {
         self.oldPath = oldPath
         self.newPath = newPath
         self.status = status
+        self.underlyingStatus = underlyingStatus ?? status
         self.hunks = hunks
     }
 }
@@ -103,6 +107,7 @@ public enum UnifiedDiffParser {
         var oldPath = ""
         var newPath = ""
         var status: FileChangeStatus = .modified
+        var underlyingStatus: FileChangeStatus = .modified
         var isBinary = false
 
         // Parse header: diff --git a/foo b/foo
@@ -127,21 +132,31 @@ public enum UnifiedDiffParser {
 
             if line.hasPrefix("new file mode ") {
                 status = .added
+                underlyingStatus = .added
             } else if line.hasPrefix("deleted file mode ") {
                 status = .deleted
+                underlyingStatus = .deleted
             } else if line.hasPrefix("rename from ") {
                 status = .renamed
+                underlyingStatus = .renamed
                 oldPath = String(line.dropFirst("rename from ".count))
             } else if line.hasPrefix("rename to ") {
                 status = .renamed
+                underlyingStatus = .renamed
                 newPath = String(line.dropFirst("rename to ".count))
             } else if line.hasPrefix("Binary files ") || line == "GIT binary patch" {
                 isBinary = true
+                if line.hasPrefix("Binary files /dev/null and ") {
+                    underlyingStatus = .added
+                } else if line.contains(" and /dev/null ") {
+                    underlyingStatus = .deleted
+                }
                 status = .binary
             } else if line.hasPrefix("--- ") {
                 let cleaned = cleanPatchPath(String(line.dropFirst(4)))
                 if cleaned == "/dev/null" {
                     status = .added
+                    underlyingStatus = .added
                 } else if !cleaned.isEmpty {
                     oldPath = cleaned
                 }
@@ -149,6 +164,7 @@ public enum UnifiedDiffParser {
                 let cleaned = cleanPatchPath(String(line.dropFirst(4)))
                 if cleaned == "/dev/null" {
                     status = .deleted
+                    underlyingStatus = .deleted
                 } else if !cleaned.isEmpty {
                     newPath = cleaned
                 }
@@ -171,7 +187,13 @@ public enum UnifiedDiffParser {
         if oldPath.isEmpty { oldPath = newPath }
         if newPath.isEmpty { newPath = oldPath }
 
-        return (ParsedFilePatch(oldPath: oldPath, newPath: newPath, status: status, hunks: hunks), i)
+        return (ParsedFilePatch(
+            oldPath: oldPath,
+            newPath: newPath,
+            status: status,
+            underlyingStatus: underlyingStatus,
+            hunks: hunks
+        ), i)
     }
 
     private static func parsePlainUnifiedSection(lines: [String], start: Int) -> (ParsedFilePatch?, Int) {

@@ -217,6 +217,8 @@ struct MainWindowView: View {
                     highlightRevision: session.highlightRevision,
                     expansionRevision: session.expansionRevision,
                     commentRevision: session.commentRevision,
+                    imageModeRevision: session.imageModeRevision,
+                    imageCompareRevision: session.imageCompareRevision,
                     findController: state.findController,
                     isFindPresented: state.findController.isPresented,
                     findQuery: state.findController.query,

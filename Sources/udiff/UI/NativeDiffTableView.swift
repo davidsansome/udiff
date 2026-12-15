@@ -7,6 +7,7 @@ import UDiffCore
 
 enum FlatDiffRow {
     case fileHeader(FileDiff)
+    case imageDiff(FileDiff)
     case binaryPlaceholder(FileDiff)
     case emptyPlaceholder(FileDiff)
     case codeRow(file: FileDiff, row: SideBySideRow)
@@ -498,6 +499,8 @@ struct NativeDiffTableView: NSViewRepresentable {
     let highlightRevision: Int
     let expansionRevision: Int
     let commentRevision: Int
+    let imageModeRevision: Int
+    let imageCompareRevision: Int
     let findController: DiffFindController
     let isFindPresented: Bool
     let findQuery: String
@@ -540,6 +543,8 @@ struct NativeDiffTableView: NSViewRepresentable {
             highlightRevision: highlightRevision,
             expansionRevision: expansionRevision,
             commentRevision: commentRevision,
+            imageModeRevision: imageModeRevision,
+            imageCompareRevision: imageCompareRevision,
             findController: findController,
             isFindPresented: isFindPresented,
             findQuery: findQuery,
@@ -558,6 +563,8 @@ struct NativeDiffTableView: NSViewRepresentable {
             highlightRevision: highlightRevision,
             expansionRevision: expansionRevision,
             commentRevision: commentRevision,
+            imageModeRevision: imageModeRevision,
+            imageCompareRevision: imageCompareRevision,
             findController: findController,
             isFindPresented: isFindPresented,
             findQuery: findQuery,
@@ -594,6 +601,8 @@ struct NativeDiffTableView: NSViewRepresentable {
 
         private var flatRows: [FlatDiffRow] = []
         private var commentCardRowIndices = IndexSet()
+        private var imageDiffRowIndices = IndexSet()
+        private var lastMeasuredImageCardWidth: Int = 0
         private struct CachedCommentHeight {
             let body: String
             let paneWidthBucket: Int
@@ -624,6 +633,8 @@ struct NativeDiffTableView: NSViewRepresentable {
         private var lastHighlightRevision: Int = -1
         private var lastExpansionRevision: Int = -1
         private var lastCommentRevision: Int = -1
+        private var lastImageModeRevision: Int = -1
+        private var lastImageCompareRevision: Int = -1
         private var lastFindPresented: Bool = false
         private var lastFindQuery: String = ""
         private var lastFindCaseSensitive: Bool = false
@@ -754,6 +765,8 @@ struct NativeDiffTableView: NSViewRepresentable {
             highlightRevision: Int,
             expansionRevision: Int,
             commentRevision: Int,
+            imageModeRevision: Int,
+            imageCompareRevision: Int,
             findController: DiffFindController,
             isFindPresented: Bool,
             findQuery: String,
@@ -772,6 +785,8 @@ struct NativeDiffTableView: NSViewRepresentable {
                 || commentRevision != lastCommentRevision
             let fontChanged = fontSize != lastFontSize
             let highlightsChanged = highlightRevision != lastHighlightRevision
+            let imageModeChanged = imageModeRevision != lastImageModeRevision
+            let imageCompareChanged = imageCompareRevision != lastImageCompareRevision
             let findChanged = isFindPresented != lastFindPresented
                 || findQuery != lastFindQuery
                 || findCaseSensitive != lastFindCaseSensitive
@@ -780,7 +795,7 @@ struct NativeDiffTableView: NSViewRepresentable {
             self.contextLines = contextLines
             self.fontSize = fontSize
 
-            guard structureChanged || fontChanged || highlightsChanged || findChanged else { return false }
+            guard structureChanged || fontChanged || highlightsChanged || imageModeChanged || imageCompareChanged || findChanged else { return false }
 
             lastDocID = docKey
             lastContextLines = contextLines
@@ -788,6 +803,8 @@ struct NativeDiffTableView: NSViewRepresentable {
             lastHighlightRevision = highlightRevision
             lastExpansionRevision = expansionRevision
             lastCommentRevision = commentRevision
+            lastImageModeRevision = imageModeRevision
+            lastImageCompareRevision = imageCompareRevision
             lastFindPresented = isFindPresented
             lastFindQuery = findQuery
             lastFindCaseSensitive = findCaseSensitive
@@ -847,6 +864,11 @@ struct NativeDiffTableView: NSViewRepresentable {
                 if highlightsChanged {
                     // Only repaint built code rows in-place — zero reloadData, zero scroll jump!
                     refreshVisibleCodeCells()
+                }
+                if imageModeChanged {
+                    refreshImageDiffRows(recomputeHeights: true)
+                } else if imageCompareChanged {
+                    refreshImageDiffRows(recomputeHeights: false)
                 }
                 if findChanged {
                     if isFindPresented {
@@ -1015,6 +1037,7 @@ struct NativeDiffTableView: NSViewRepresentable {
         private func rebuildFlatRows() {
             var rows: [FlatDiffRow] = []
             var commentIndices = IndexSet()
+            var imageIndices = IndexSet()
             var startMap: [String: Int] = [:]
             var codeRangeMap: [String: ClosedRange<Int>] = [:]
             var ranges: [(String, CGFloat, CGFloat)] = []
@@ -1074,7 +1097,11 @@ struct NativeDiffTableView: NSViewRepresentable {
                 var firstCodeRow: Int?
                 var lastCodeRow: Int?
 
-                if file.status == .binary {
+                if file.imageDiff != nil {
+                    imageIndices.insert(rows.count)
+                    rows.append(.imageDiff(file))
+                    currentY += measuredImageHeight(for: file)
+                } else if file.status == .binary {
                     rows.append(.binaryPlaceholder(file))
                     currentY += 44
                 } else if file.rows.isEmpty {
@@ -1146,6 +1173,7 @@ struct NativeDiffTableView: NSViewRepresentable {
             rows.append(.fileSpacer)
             self.flatRows = rows
             self.commentCardRowIndices = commentIndices
+            self.imageDiffRowIndices = imageIndices
             self.fileStartRowIndex = startMap
             self.fileCodeRowRange = codeRangeMap
             self.fileYRange = ranges
@@ -1230,16 +1258,16 @@ struct NativeDiffTableView: NSViewRepresentable {
             let needsContentRefresh = forceContentRefresh || currentStickyFileID != state.fileID
             currentStickyFileID = state.fileID
             let makeRootView: (() -> FileHeaderRowView)? = needsContentRefresh ? { [weak self] in
-                FileHeaderRowView(
-                    file: file,
-                    onExpandAll: { [weak self] in
-                        guard let self else { return }
-                        self.session.expandAllInFile(file, contextLines: self.contextLines)
-                    },
-                    onCollapseAll: { [weak self] in
-                        self?.session.collapseAllInFile(file)
-                    }
-                )
+                guard let self else {
+                    return FileHeaderRowView(
+                        file: file,
+                        imageMode: .sideBySide,
+                        onSelectImageMode: { _ in },
+                        onExpandAll: {},
+                        onCollapseAll: {}
+                    )
+                }
+                return self.makeFileHeaderView(for: file)
             } : nil
             containerView.stickyHeaderOverlay.apply(state: state, makeRootView: makeRootView)
         }
@@ -2087,6 +2115,7 @@ struct NativeDiffTableView: NSViewRepresentable {
             guard row < flatRows.count else { return 18 }
             switch flatRows[row] {
             case .fileHeader: return kFileHeaderHeight
+            case .imageDiff(let file): return measuredImageHeight(for: file)
             case .binaryPlaceholder: return 44
             case .emptyPlaceholder: return 40
             case .codeRow: return codeRowHeight(for: fontSize)
@@ -2101,13 +2130,113 @@ struct NativeDiffTableView: NSViewRepresentable {
 
         func tableViewColumnDidResize(_ notification: Notification) {
             containerView?.updateStickyHeaderOverlayFrame()
-            guard let tableView, !commentCardRowIndices.isEmpty else { return }
-            let bucket = Int(max(180, currentCommentPaneWidth() - 1).rounded())
-            guard bucket != lastMeasuredCommentPaneWidth else { return }
-            lastMeasuredCommentPaneWidth = bucket
-            tableView.noteHeightOfRows(withIndexesChanged: commentCardRowIndices)
+            guard let tableView else { return }
+            var changedIndices = IndexSet()
+            if !commentCardRowIndices.isEmpty {
+                let bucket = Int(max(180, currentCommentPaneWidth() - 1).rounded())
+                if bucket != lastMeasuredCommentPaneWidth {
+                    lastMeasuredCommentPaneWidth = bucket
+                    changedIndices.formUnion(commentCardRowIndices)
+                }
+            }
+            if !imageDiffRowIndices.isEmpty {
+                let cardBucket = Int((currentImageCardWidth() / 16.0).rounded()) * 16
+                if cardBucket != lastMeasuredImageCardWidth {
+                    lastMeasuredImageCardWidth = cardBucket
+                    changedIndices.formUnion(imageDiffRowIndices)
+                    let visibleRows = tableView.rows(in: tableView.visibleRect)
+                    if visibleRows.length > 0 {
+                        for row in visibleRows.location..<(visibleRows.location + visibleRows.length)
+                        where row < flatRows.count {
+                            if case .imageDiff(let file) = flatRows[row],
+                               let cell = tableView.view(atColumn: 0, row: row, makeIfNecessary: false) as? ImageDiffRowCellView {
+                                cell.configure(rootView: makeImageDiffContentView(for: file))
+                            }
+                        }
+                    }
+                }
+            }
+            guard !changedIndices.isEmpty else { return }
+            tableView.noteHeightOfRows(withIndexesChanged: changedIndices)
             recomputeFileYRangesFromTable()
             updateStickyHeader(forceContentRefresh: false)
+        }
+
+        private func currentImageCardWidth() -> CGFloat {
+            let tableW = tableView?.bounds.width ?? 0
+            let clipW = scrollView?.contentView.bounds.width ?? 0
+            let effectiveWidth = tableW > 0 ? tableW : (clipW > 0 ? clipW : 900)
+            return max(320, effectiveWidth - kCardHorizontalInset * 2)
+        }
+
+        private func measuredImageHeight(for file: FileDiff) -> CGFloat {
+            guard let imageDiff = file.imageDiff else { return 44 }
+            let mode = session.imageMode(for: file.id)
+            return ImageDiffLayout.rowHeight(
+                for: imageDiff,
+                mode: mode,
+                cardWidth: currentImageCardWidth()
+            )
+        }
+
+        private func makeFileHeaderView(for file: FileDiff) -> FileHeaderRowView {
+            FileHeaderRowView(
+                file: file,
+                imageMode: session.imageMode(for: file.id),
+                onSelectImageMode: { [weak self] mode in
+                    self?.session.setImageMode(mode, for: file.id)
+                },
+                onExpandAll: { [weak self] in
+                    guard let self else { return }
+                    self.session.expandAllInFile(file, contextLines: self.contextLines)
+                },
+                onCollapseAll: { [weak self] in
+                    self?.session.collapseAllInFile(file)
+                }
+            )
+        }
+
+        private func makeImageDiffContentView(for file: FileDiff) -> ImageDiffCardContentView {
+            ImageDiffCardContentView(
+                file: file,
+                imageDiff: file.imageDiff ?? ImageDiffData(oldData: nil, newData: nil),
+                mode: session.imageMode(for: file.id),
+                compareShowsNew: session.isCompareShowingNew(for: file),
+                onToggleCompareSide: { [weak self] showNew in
+                    self?.session.setCompareShowingNew(showNew, for: file.id)
+                },
+                cardWidth: currentImageCardWidth(),
+                includeCardChrome: true,
+                cardHorizontalInset: kCardHorizontalInset
+            )
+        }
+
+        private func refreshImageDiffRows(recomputeHeights: Bool) {
+            guard let tableView else { return }
+            let visibleRows = tableView.rows(in: tableView.visibleRect)
+            if visibleRows.length > 0 {
+                for row in visibleRows.location..<(visibleRows.location + visibleRows.length) where row < flatRows.count {
+                    switch flatRows[row] {
+                    case .imageDiff(let file):
+                        if let cell = tableView.view(atColumn: 0, row: row, makeIfNecessary: false) as? ImageDiffRowCellView {
+                            cell.configure(rootView: makeImageDiffContentView(for: file))
+                        }
+                    case .fileHeader(let file) where file.isImage && recomputeHeights:
+                        if let host = tableView.view(atColumn: 0, row: row, makeIfNecessary: false) as? NSHostingView<FileHeaderRowView> {
+                            host.rootView = makeFileHeaderView(for: file)
+                        }
+                    default:
+                        break
+                    }
+                }
+            }
+            if recomputeHeights {
+                if !imageDiffRowIndices.isEmpty {
+                    tableView.noteHeightOfRows(withIndexesChanged: imageDiffRowIndices)
+                }
+                recomputeFileYRangesFromTable()
+                updateStickyHeader(forceContentRefresh: true)
+            }
         }
 
         func tableView(_ tableView: NSTableView, viewFor tableColumn: NSTableColumn?, row: Int) -> NSView? {
@@ -2160,16 +2289,7 @@ struct NativeDiffTableView: NSViewRepresentable {
 
             case .fileHeader(let file):
                 let id = NSUserInterfaceItemIdentifier("FileHeaderCell")
-                let view = FileHeaderRowView(
-                    file: file,
-                    onExpandAll: { [weak self] in
-                        guard let self else { return }
-                        self.session.expandAllInFile(file, contextLines: self.contextLines)
-                    },
-                    onCollapseAll: { [weak self] in
-                        self?.session.collapseAllInFile(file)
-                    }
-                )
+                let view = makeFileHeaderView(for: file)
                 if let reused = tableView.makeView(withIdentifier: id, owner: self) as? NSHostingView<FileHeaderRowView> {
                     reused.rootView = view
                     return reused
@@ -2177,6 +2297,11 @@ struct NativeDiffTableView: NSViewRepresentable {
                 let host = NSHostingView(rootView: view)
                 host.identifier = id
                 return host
+
+            case .imageDiff(let file):
+                let cell = ImageDiffRowCellView()
+                cell.configure(rootView: makeImageDiffContentView(for: file))
+                return cell
 
             case .divider(let file, let divider):
                 let id = NSUserInterfaceItemIdentifier("DividerCell")
@@ -2281,6 +2406,29 @@ struct NativeDiffTableView: NSViewRepresentable {
 }
 
 // MARK: - Spacer & Rounded Card Footer Cells
+
+private final class ImageDiffRowCellView: NSView {
+    private var hostingView: NSHostingView<ImageDiffCardContentView>?
+
+    func configure(rootView: ImageDiffCardContentView) {
+        if let hostingView {
+            hostingView.rootView = rootView
+        } else {
+            let host = NSHostingView(rootView: rootView)
+            host.sizingOptions = []
+            host.safeAreaRegions = []
+            host.translatesAutoresizingMaskIntoConstraints = false
+            addSubview(host)
+            NSLayoutConstraint.activate([
+                host.leadingAnchor.constraint(equalTo: leadingAnchor),
+                host.trailingAnchor.constraint(equalTo: trailingAnchor),
+                host.topAnchor.constraint(equalTo: topAnchor),
+                host.bottomAnchor.constraint(equalTo: bottomAnchor)
+            ])
+            hostingView = host
+        }
+    }
+}
 
 private final class SpacerCellView: NSView {
     override func draw(_ dirtyRect: NSRect) {
@@ -3152,6 +3300,8 @@ final class CodeRowCellView: NSView {
 
 private struct FileHeaderRowView: View {
     let file: FileDiff
+    let imageMode: ImageDiffMode
+    let onSelectImageMode: (ImageDiffMode) -> Void
     let onExpandAll: () -> Void
     let onCollapseAll: () -> Void
 
@@ -3165,7 +3315,7 @@ private struct FileHeaderRowView: View {
                 .truncationMode(.middle)
                 .textSelection(.enabled)
 
-            Text(file.language.displayName)
+            Text(file.typeBadgeLabel)
                 .font(.system(size: 10, weight: .medium))
                 .foregroundStyle(.secondary)
                 .padding(.horizontal, 6)
@@ -3174,24 +3324,39 @@ private struct FileHeaderRowView: View {
 
             Spacer()
 
-            HStack(spacing: 6) {
-                Text("+\(file.addedCount)")
-                    .font(.system(size: 11, weight: .semibold, design: .monospaced))
-                    .foregroundStyle(.green)
-                Text("-\(file.deletedCount)")
-                    .font(.system(size: 11, weight: .semibold, design: .monospaced))
-                    .foregroundStyle(.red)
-            }
+            if file.isImage {
+                Picker("Image diff mode", selection: Binding(
+                    get: { imageMode },
+                    set: { onSelectImageMode($0) }
+                )) {
+                    ForEach(ImageDiffMode.allCases) { mode in
+                        Text(mode.title).tag(mode)
+                    }
+                }
+                .pickerStyle(.segmented)
+                .labelsHidden()
+                .controlSize(.small)
+                .fixedSize()
+            } else {
+                HStack(spacing: 6) {
+                    Text("+\(file.addedCount)")
+                        .font(.system(size: 11, weight: .semibold, design: .monospaced))
+                        .foregroundStyle(.green)
+                    Text("-\(file.deletedCount)")
+                        .font(.system(size: 11, weight: .semibold, design: .monospaced))
+                        .foregroundStyle(.red)
+                }
 
-            if file.hasFullSource || (file.status == .deleted && !file.rows.isEmpty) {
-                Divider().frame(height: 13)
-                Button("Expand All", action: onExpandAll)
-                    .buttonStyle(.borderless)
-                    .font(.system(size: 11))
+                if file.hasFullSource || (file.status == .deleted && !file.rows.isEmpty) {
+                    Divider().frame(height: 13)
+                    Button("Expand All", action: onExpandAll)
+                        .buttonStyle(.borderless)
+                        .font(.system(size: 11))
 
-                Button("Collapse", action: onCollapseAll)
-                    .buttonStyle(.borderless)
-                    .font(.system(size: 11))
+                    Button("Collapse", action: onCollapseAll)
+                        .buttonStyle(.borderless)
+                        .font(.system(size: 11))
+                }
             }
         }
         .padding(.horizontal, 12)

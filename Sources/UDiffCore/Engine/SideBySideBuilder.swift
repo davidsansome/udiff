@@ -58,21 +58,23 @@ public enum SideBySideBuilder {
     public static func buildFileDiff(
         from patch: ParsedFilePatch,
         oldLines: [String]?,
-        newLines: [String]?
+        newLines: [String]?,
+        imageDiff: ImageDiffData? = nil
     ) -> FileDiff {
         let language = DiffLanguage.detect(from: patch.status == .deleted ? patch.oldPath : patch.newPath)
 
-        if patch.status == .binary {
+        if patch.status == .binary || imageDiff != nil {
             return FileDiff(
                 oldPath: patch.oldPath,
                 newPath: patch.newPath,
-                status: .binary,
+                status: imageDiff != nil ? patch.underlyingStatus : patch.status,
                 language: language,
                 oldLines: nil,
                 newLines: nil,
                 rows: [],
                 addedCount: 0,
-                deletedCount: 0
+                deletedCount: 0,
+                imageDiff: imageDiff
             )
         }
 

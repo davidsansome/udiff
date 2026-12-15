@@ -23,6 +23,8 @@ final class DiffSession: Identifiable {
     var contextLinesOverride: Int?
     var selectedFileID: String?
     var expansionsByFile: [String: [Int: GapExpansion]] = [:]
+    var imageModeByFile: [String: ImageDiffMode] = [:]
+    var imageCompareShowNewByFile: [String: Bool] = [:]
     var comments: [ReviewComment] = []
     var activeCommentTarget: CommentTarget?
     var commentDraftText: String = ""
@@ -33,6 +35,8 @@ final class DiffSession: Identifiable {
     var highlightRevision: Int = 0
     var expansionRevision: Int = 0
     var commentRevision: Int = 0
+    var imageModeRevision: Int = 0
+    var imageCompareRevision: Int = 0
     @ObservationIgnored private var displayItemsCache: [String: (contextLines: Int, items: [DisplayItem])] = [:]
     @ObservationIgnored private var inFlightHighlightIDs: Set<String> = []
     @ObservationIgnored private var fullHighlightedFileIDs: Set<String> = []
@@ -78,7 +82,8 @@ final class DiffSession: Identifiable {
 
     private nonisolated static func totalLineCount(of doc: DiffDocument) -> Int {
         doc.files.reduce(0) { sum, f in
-            sum + (f.oldLines?.count ?? 0) + (f.newLines?.count ?? 0) + f.rows.count
+            let imageEquivalentLines = (f.imageDiff?.totalByteCount ?? 0) / 512
+            return sum + (f.oldLines?.count ?? 0) + (f.newLines?.count ?? 0) + f.rows.count + imageEquivalentLines
         }
     }
 
@@ -291,6 +296,8 @@ final class DiffSession: Identifiable {
         self.document = cached.document
         self.selectedFileID = cached.document.files.first?.id
         self.expansionsByFile = [:]
+        self.imageModeByFile = [:]
+        self.imageCompareShowNewByFile = [:]
         self.displayItemsCache = [:]
         self.activeCommentTarget = nil
         self.commentDraftText = ""
@@ -316,6 +323,8 @@ final class DiffSession: Identifiable {
         self.document = newDoc
         self.selectedFileID = newDoc.files.first?.id
         self.expansionsByFile = [:]
+        self.imageModeByFile = [:]
+        self.imageCompareShowNewByFile = [:]
         self.displayItemsCache = [:]
         self.activeCommentTarget = nil
         self.commentDraftText = ""
@@ -335,6 +344,26 @@ final class DiffSession: Identifiable {
     var selectedFile: FileDiff? {
         guard let selectedFileID else { return document.files.first }
         return document.files.first(where: { $0.id == selectedFileID }) ?? document.files.first
+    }
+
+    func imageMode(for fileID: String) -> ImageDiffMode {
+        imageModeByFile[fileID] ?? .sideBySide
+    }
+
+    func setImageMode(_ mode: ImageDiffMode, for fileID: String) {
+        guard imageMode(for: fileID) != mode else { return }
+        imageModeByFile[fileID] = mode
+        imageModeRevision += 1
+    }
+
+    func isCompareShowingNew(for file: FileDiff) -> Bool {
+        imageCompareShowNewByFile[file.id] ?? (file.imageDiff?.newData != nil)
+    }
+
+    func setCompareShowingNew(_ showNew: Bool, for fileID: String) {
+        guard imageCompareShowNewByFile[fileID] != showNew else { return }
+        imageCompareShowNewByFile[fileID] = showNew
+        imageCompareRevision += 1
     }
 
     func displayItems(for file: FileDiff, contextLines: Int) -> [DisplayItem] {

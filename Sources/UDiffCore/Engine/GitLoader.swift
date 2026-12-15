@@ -279,34 +279,36 @@ public enum DiffLoader {
         mark("git diff + rev-parse")
         var patches = UnifiedDiffParser.parse(diffText)
         var untrackedLinesByPath: [String: [String]] = [:]
+        var untrackedImageDataByPath: [String: Data] = [:]
+        var untrackedImageBytes = 0
         if !workingTreeUntrackedPaths.isEmpty {
             let existingNewPaths = Set(patches.map(\.newPath))
             for relPath in workingTreeUntrackedPaths where !existingNewPaths.contains(relPath) {
-                let (patch, lines) = buildUntrackedFilePatch(relPath: relPath, repoRoot: repoRoot)
+                let (patch, lines, imageData) = buildUntrackedFilePatch(relPath: relPath, repoRoot: repoRoot)
                 if let patch {
                     patches.append(patch)
                     if let lines {
                         untrackedLinesByPath[relPath] = lines
+                    }
+                    if let imageData,
+                       untrackedImageBytes + imageData.count <= ImageDiffEngine.maxTotalDocumentImageBytes {
+                        untrackedImageDataByPath[relPath] = imageData
+                        untrackedImageBytes += imageData.count
                     }
                 }
             }
         }
         mark("UnifiedDiffParser.parse")
 
-        // Batch-fetch all git blobs in a single `git cat-file --batch` subprocess
-        var blobSpecs: [String] = []
-        for patch in patches where patch.status != .binary {
-            if patch.status != .added, let oldRef, oldRef != emptyTreeSHA {
-                blobSpecs.append("\(oldRef):\(patch.oldPath)")
-            }
-            if patch.status != .deleted, let newRef, newRef != emptyTreeSHA {
-                blobSpecs.append("\(newRef):\(patch.newPath)")
-            }
-        }
+        // Batch-fetch all git blobs (text + images) in a single `git cat-file --batch` subprocess
+        let (textBlobSpecs, imageBlobSpecs) = collectBlobSpecs(
+            patches: patches,
+            oldRef: oldRef,
+            newRef: newRef
+        )
         // Run `git cat-file --batch` and `loadLinearBranchContext` in parallel!
-        let specsSnapshot = blobSpecs
         final class ParallelBox: @unchecked Sendable {
-            var blobs: [String: [String]] = [:]
+            var blobs = GitBlobBatch()
             var branch: BranchCommitContext?
         }
         let parallelBox = ParallelBox()
@@ -314,7 +316,11 @@ public enum DiffLoader {
 
         parallelGroup.enter()
         DispatchQueue.global(qos: .userInitiated).async {
-            parallelBox.blobs = batchReadGitBlobs(specs: specsSnapshot, cwd: repoRoot)
+            parallelBox.blobs = batchReadGitBlobs(
+                textSpecs: textBlobSpecs,
+                rawSpecs: imageBlobSpecs,
+                cwd: repoRoot
+            )
             parallelGroup.leave()
         }
 
@@ -331,17 +337,19 @@ public enum DiffLoader {
         }
 
         parallelGroup.wait()
-        let blobCache = parallelBox.blobs
+        let blobBatch = parallelBox.blobs
         let branchContext = preloadedBranchContext ?? parallelBox.branch
-        mark("blobs (\(blobSpecs.count)) + branch")
+        mark("blobs (\(textBlobSpecs.count + imageBlobSpecs.count)) + branch")
 
         let files = buildFileDiffs(
             patches: patches,
             oldRef: oldRef,
             newRef: newRef,
-            blobCache: blobCache,
+            blobCache: blobBatch.text,
+            rawBlobCache: blobBatch.raw,
             workingTreeRoot: newRef == nil ? repoRoot : nil,
-            preloadedNewLines: untrackedLinesByPath
+            preloadedNewLines: untrackedLinesByPath,
+            preloadedNewImageData: untrackedImageDataByPath
         )
         mark("SideBySideBuilder")
 
@@ -448,22 +456,24 @@ public enum DiffLoader {
         let displayTitle = "\(shortSHA) \(parsed.subject)".trimmingCharacters(in: .whitespaces)
 
         let patches = UnifiedDiffParser.parse(parsed.patchBody)
-        var blobSpecs: [String] = []
-        for patch in patches where patch.status != .binary {
-            if patch.status != .added && oldRef != emptyTreeSHA {
-                blobSpecs.append("\(oldRef):\(patch.oldPath)")
-            }
-            if patch.status != .deleted && newRef != emptyTreeSHA {
-                blobSpecs.append("\(newRef):\(patch.newPath)")
-            }
-        }
-        let blobCache = batchReadGitBlobs(specs: blobSpecs, cwd: bareRepoPath, credentialHelper: credentialHelper)
+        let (textBlobSpecs, imageBlobSpecs) = collectBlobSpecs(
+            patches: patches,
+            oldRef: oldRef,
+            newRef: newRef
+        )
+        let blobBatch = batchReadGitBlobs(
+            textSpecs: textBlobSpecs,
+            rawSpecs: imageBlobSpecs,
+            cwd: bareRepoPath,
+            credentialHelper: credentialHelper
+        )
 
         let files = buildFileDiffs(
             patches: patches,
             oldRef: oldRef,
             newRef: newRef,
-            blobCache: blobCache,
+            blobCache: blobBatch.text,
+            rawBlobCache: blobBatch.raw,
             workingTreeRoot: nil
         )
 
@@ -597,18 +607,13 @@ public enum DiffLoader {
         }
 
         let patches = UnifiedDiffParser.parse(diffText)
-        var blobSpecs: [String] = []
-        for patch in patches where patch.status != .binary {
-            if patch.status != .added && oldRef != emptyTreeSHA {
-                blobSpecs.append("\(oldRef):\(patch.oldPath)")
-            }
-            if patch.status != .deleted && newRef != emptyTreeSHA {
-                blobSpecs.append("\(newRef):\(patch.newPath)")
-            }
-        }
-        let specsSnapshot = blobSpecs
+        let (textBlobSpecs, imageBlobSpecs) = collectBlobSpecs(
+            patches: patches,
+            oldRef: oldRef,
+            newRef: newRef
+        )
         final class BareParallelBox: @unchecked Sendable {
-            var blobs: [String: [String]] = [:]
+            var blobs = GitBlobBatch()
             var branch: BranchCommitContext?
         }
         let parallelBox = BareParallelBox()
@@ -616,7 +621,11 @@ public enum DiffLoader {
 
         parallelGroup.enter()
         DispatchQueue.global(qos: .userInitiated).async {
-            parallelBox.blobs = batchReadGitBlobs(specs: specsSnapshot, cwd: bareRepoPath)
+            parallelBox.blobs = batchReadGitBlobs(
+                textSpecs: textBlobSpecs,
+                rawSpecs: imageBlobSpecs,
+                cwd: bareRepoPath
+            )
             parallelGroup.leave()
         }
 
@@ -633,14 +642,15 @@ public enum DiffLoader {
         }
 
         parallelGroup.wait()
-        let blobCache = parallelBox.blobs
+        let blobBatch = parallelBox.blobs
         let branchContext = preloadedBranchContext ?? parallelBox.branch
 
         let files = buildFileDiffs(
             patches: patches,
             oldRef: oldRef,
             newRef: newRef,
-            blobCache: blobCache,
+            blobCache: blobBatch.text,
+            rawBlobCache: blobBatch.raw,
             workingTreeRoot: nil
         )
 
@@ -938,21 +948,21 @@ public enum DiffLoader {
 
     private static let maxUntrackedTextFileBytes: UInt64 = 5 * 1024 * 1024
 
-    /// Synthesizes a `ParsedFilePatch` (and decoded text lines, if non-binary) for an untracked working-tree file.
+    /// Synthesizes a `ParsedFilePatch` (and decoded text lines or raw image bytes) for an untracked working-tree file.
     private static func buildUntrackedFilePatch(
         relPath: String,
         repoRoot: String
-    ) -> (patch: ParsedFilePatch?, lines: [String]?) {
+    ) -> (patch: ParsedFilePatch?, lines: [String]?, imageData: Data?) {
         let fullURL = URL(fileURLWithPath: repoRoot).appendingPathComponent(relPath)
         // Use attributesOfItem (lstat semantics) so we never dereference symlinks outside the repo.
         guard let attrs = try? FileManager.default.attributesOfItem(atPath: fullURL.path),
               let fileType = attrs[.type] as? FileAttributeType else {
-            return (nil, nil)
+            return (nil, nil, nil)
         }
 
         if fileType == .typeSymbolicLink {
             guard let target = try? FileManager.default.destinationOfSymbolicLink(atPath: fullURL.path) else {
-                return (nil, nil)
+                return (nil, nil, nil)
             }
             let lines = [target]
             let hunk = ParsedHunk(
@@ -964,26 +974,40 @@ public enum DiffLoader {
                 lines: [ParsedPatchLine(kind: .added, text: target)]
             )
             let patch = ParsedFilePatch(oldPath: relPath, newPath: relPath, status: .added, hunks: [hunk])
-            return (patch, lines)
+            return (patch, lines, nil)
         }
 
         guard fileType == .typeRegular else {
-            return (nil, nil)
+            return (nil, nil, nil)
         }
 
-        if let size = attrs[.size] as? UInt64, size > maxUntrackedTextFileBytes {
-            let patch = ParsedFilePatch(oldPath: relPath, newPath: relPath, status: .binary, hunks: [])
-            return (patch, nil)
+        let isImage = ImageDiffEngine.isImagePath(relPath)
+        let sizeLimit: UInt64 = isImage ? UInt64(ImageDiffEngine.maxImageBytes) : maxUntrackedTextFileBytes
+        if let size = attrs[.size] as? UInt64, size > sizeLimit {
+            let patch = ParsedFilePatch(
+                oldPath: relPath,
+                newPath: relPath,
+                status: .binary,
+                underlyingStatus: .added,
+                hunks: []
+            )
+            return (patch, nil, nil)
         }
 
         guard let data = try? Data(contentsOf: fullURL) else {
-            return (nil, nil)
+            return (nil, nil, nil)
         }
 
         // Match git's `buffer_is_binary` heuristic: NUL byte within the first 8000 bytes.
         if data.prefix(8000).contains(0) {
-            let patch = ParsedFilePatch(oldPath: relPath, newPath: relPath, status: .binary, hunks: [])
-            return (patch, nil)
+            let patch = ParsedFilePatch(
+                oldPath: relPath,
+                newPath: relPath,
+                status: .binary,
+                underlyingStatus: .added,
+                hunks: []
+            )
+            return (patch, nil, isImage ? data : nil)
         }
 
         let text = String(decoding: data, as: UTF8.self)
@@ -1004,7 +1028,82 @@ public enum DiffLoader {
             ]
         }
         let patch = ParsedFilePatch(oldPath: relPath, newPath: relPath, status: .added, hunks: hunks)
-        return (patch, lines)
+        return (patch, lines, nil)
+    }
+
+    private struct GitBlobBatch: Sendable {
+        var text: [String: [String]] = [:]
+        var raw: [String: Data] = [:]
+    }
+
+    private static func isImageCandidate(_ patch: ParsedFilePatch) -> Bool {
+        guard patch.status == .binary || patch.hunks.isEmpty else { return false }
+        return ImageDiffEngine.isImagePath(patch.oldPath) || ImageDiffEngine.isImagePath(patch.newPath)
+    }
+
+    private static func collectBlobSpecs(
+        patches: [ParsedFilePatch],
+        oldRef: String?,
+        newRef: String?
+    ) -> (textSpecs: [String], imageSpecs: [String]) {
+        var textSpecs: [String] = []
+        var imageSpecs: [String] = []
+        for patch in patches {
+            if isImageCandidate(patch) {
+                if patch.underlyingStatus != .added, let oldRef, oldRef != emptyTreeSHA {
+                    imageSpecs.append("\(oldRef):\(patch.oldPath)")
+                }
+                if patch.underlyingStatus != .deleted, let newRef, newRef != emptyTreeSHA {
+                    imageSpecs.append("\(newRef):\(patch.newPath)")
+                }
+            } else if patch.status != .binary {
+                if patch.status != .added, let oldRef, oldRef != emptyTreeSHA {
+                    textSpecs.append("\(oldRef):\(patch.oldPath)")
+                }
+                if patch.status != .deleted, let newRef, newRef != emptyTreeSHA {
+                    textSpecs.append("\(newRef):\(patch.newPath)")
+                }
+            }
+        }
+        return (textSpecs, imageSpecs)
+    }
+
+    private final class ImageByteBudget: @unchecked Sendable {
+        private let lock = NSLock()
+        private var remaining: Int
+
+        init(limit: Int = ImageDiffEngine.maxTotalDocumentImageBytes) {
+            self.remaining = limit
+        }
+
+        func reserve(_ bytes: Int) -> Bool {
+            guard bytes >= 0 else { return false }
+            lock.lock()
+            defer { lock.unlock() }
+            guard bytes <= remaining else { return false }
+            remaining -= bytes
+            return true
+        }
+    }
+
+    private static func readWorkingTreeImageData(
+        relPath: String,
+        workingTreeRoot: String,
+        budget: ImageByteBudget
+    ) -> Data? {
+        let fullURL = URL(fileURLWithPath: workingTreeRoot).appendingPathComponent(relPath)
+        guard let attrs = try? FileManager.default.attributesOfItem(atPath: fullURL.path),
+              let fileType = attrs[.type] as? FileAttributeType,
+              fileType == .typeRegular else {
+            return nil
+        }
+        if let size = attrs[.size] as? UInt64 {
+            guard size <= UInt64(ImageDiffEngine.maxImageBytes),
+                  budget.reserve(Int(size)) else {
+                return nil
+            }
+        }
+        return try? Data(contentsOf: fullURL)
     }
 
     /// Builds `FileDiff` objects from parsed patches, parallelizing across cores when there are multiple files.
@@ -1013,12 +1112,73 @@ public enum DiffLoader {
         oldRef: String?,
         newRef: String?,
         blobCache: [String: [String]],
+        rawBlobCache: [String: Data] = [:],
         workingTreeRoot: String?,
-        preloadedNewLines: [String: [String]] = [:]
+        preloadedNewLines: [String: [String]] = [:],
+        preloadedNewImageData: [String: Data] = [:]
     ) -> [FileDiff] {
         guard !patches.isEmpty else { return [] }
+        let preallocatedBytes = rawBlobCache.values.reduce(0) { $0 + $1.count }
+            + preloadedNewImageData.values.reduce(0) { $0 + $1.count }
+        let wtImageBudget = ImageByteBudget(
+            limit: max(0, ImageDiffEngine.maxTotalDocumentImageBytes - preallocatedBytes)
+        )
 
         @Sendable func buildOne(_ patch: ParsedFilePatch) -> FileDiff {
+            if isImageCandidate(patch) {
+                let expectsOld = patch.underlyingStatus != .added
+                let expectsNew = patch.underlyingStatus != .deleted
+
+                let oldData: Data?
+                if !expectsOld {
+                    oldData = nil
+                } else if let oldRef, oldRef != emptyTreeSHA {
+                    oldData = rawBlobCache["\(oldRef):\(patch.oldPath)"]
+                } else {
+                    oldData = nil
+                }
+
+                let newData: Data?
+                if !expectsNew {
+                    newData = nil
+                } else if let preloaded = preloadedNewImageData[patch.newPath] {
+                    newData = preloaded
+                } else if let newRef, newRef != emptyTreeSHA {
+                    newData = rawBlobCache["\(newRef):\(patch.newPath)"]
+                } else if let workingTreeRoot {
+                    newData = readWorkingTreeImageData(
+                        relPath: patch.newPath,
+                        workingTreeRoot: workingTreeRoot,
+                        budget: wtImageBudget
+                    )
+                } else {
+                    newData = nil
+                }
+
+                let oldSize = oldData.flatMap(ImageDiffEngine.pixelSize(of:)).flatMap {
+                    ImageDiffEngine.isWithinPixelLimit($0) ? $0 : nil
+                }
+                let newSize = newData.flatMap(ImageDiffEngine.pixelSize(of:)).flatMap {
+                    ImageDiffEngine.isWithinPixelLimit($0) ? $0 : nil
+                }
+                let oldOK = !expectsOld || oldSize != nil
+                let newOK = !expectsNew || newSize != nil
+                if oldOK && newOK && (oldSize != nil || newSize != nil) {
+                    let imageDiff = ImageDiffData(
+                        oldData: oldSize != nil ? oldData : nil,
+                        newData: newSize != nil ? newData : nil,
+                        oldPixelSize: oldSize,
+                        newPixelSize: newSize
+                    )
+                    return SideBySideBuilder.buildFileDiff(
+                        from: patch,
+                        oldLines: nil,
+                        newLines: nil,
+                        imageDiff: imageDiff
+                    )
+                }
+            }
+
             let oldLines: [String]?
             if patch.status == .added || patch.status == .binary {
                 oldLines = nil
@@ -1071,12 +1231,20 @@ public enum DiffLoader {
 
     // MARK: - Git Subprocess Helpers
 
-    /// Fetches all requested `<rev>:<path>` blobs in a single `git cat-file --batch` subprocess.
-    private static func batchReadGitBlobs(specs: [String], cwd: String, credentialHelper: String? = nil) -> [String: [String]] {
-        guard !specs.isEmpty else { return [:] }
+    /// Fetches all requested `<rev>:<path>` text and raw binary blobs in a single `git cat-file --batch` subprocess.
+    private static func batchReadGitBlobs(
+        textSpecs: [String],
+        rawSpecs: [String] = [],
+        cwd: String,
+        credentialHelper: String? = nil
+    ) -> GitBlobBatch {
+        let allSpecs = textSpecs + rawSpecs
+        guard !allSpecs.isEmpty else { return GitBlobBatch() }
+        let rawSpecSet = Set(rawSpecs)
+        let textSpecSet = Set(textSpecs)
         // Deduplicate while preserving order
         var seen = Set<String>()
-        let uniqueSpecs = specs.filter { seen.insert($0).inserted }
+        let uniqueSpecs = allSpecs.filter { seen.insert($0).inserted }
 
         let process = Process()
         process.executableURL = gitExecutableURL
@@ -1108,7 +1276,7 @@ public enum DiffLoader {
         do {
             try process.run()
         } catch {
-            return [:]
+            return GitBlobBatch()
         }
 
         let inputData = Data((uniqueSpecs.joined(separator: "\n") + "\n").utf8)
@@ -1141,8 +1309,10 @@ public enum DiffLoader {
         // or:
         //   <spec> missing\n
         let rawData = outBox.data
-        var slices: [(spec: String, range: Range<Int>)] = []
-        slices.reserveCapacity(uniqueSpecs.count)
+        var textSlices: [(spec: String, range: Range<Int>)] = []
+        var rawBlobs: [String: Data] = [:]
+        var totalRawImageBytes = 0
+        textSlices.reserveCapacity(textSpecs.count)
 
         rawData.withUnsafeBytes { rawBuf in
             let bytes = rawBuf.bindMemory(to: UInt8.self)
@@ -1166,29 +1336,40 @@ public enum DiffLoader {
                 }
                 let contentEnd = min(count, cursor + size)
                 if parts[1] == "blob" {
-                    slices.append((spec: spec, range: cursor..<contentEnd))
+                    let range = cursor..<contentEnd
+                    if rawSpecSet.contains(spec)
+                        && size <= ImageDiffEngine.maxImageBytes
+                        && totalRawImageBytes + size <= ImageDiffEngine.maxTotalDocumentImageBytes {
+                        rawBlobs[spec] = Data(bytes[range])
+                        totalRawImageBytes += size
+                    }
+                    if textSpecSet.contains(spec) {
+                        textSlices.append((spec: spec, range: range))
+                    }
                 }
                 cursor = min(count, contentEnd + 1) // skip trailing \n
             }
         }
 
-        if slices.isEmpty { return [:] }
-
-        // Decode UTF-8 & split lines in parallel when there are multiple blobs
-        if slices.count <= 2 {
-            var result: [String: [String]] = [:]
-            result.reserveCapacity(slices.count)
-            rawData.withUnsafeBytes { rawBuf in
-                let bytes = rawBuf.bindMemory(to: UInt8.self)
-                for item in slices {
-                    let text = String(decoding: UnsafeBufferPointer(rebasing: bytes[item.range]), as: UTF8.self)
-                    result[item.spec] = splitLines(text)
-                }
-            }
-            return result
+        if textSlices.isEmpty {
+            return GitBlobBatch(text: [:], raw: rawBlobs)
         }
 
-        let sliceCount = slices.count
+        // Decode UTF-8 & split lines in parallel when there are multiple text blobs
+        if textSlices.count <= 2 {
+            var textResult: [String: [String]] = [:]
+            textResult.reserveCapacity(textSlices.count)
+            rawData.withUnsafeBytes { rawBuf in
+                let bytes = rawBuf.bindMemory(to: UInt8.self)
+                for item in textSlices {
+                    let text = String(decoding: UnsafeBufferPointer(rebasing: bytes[item.range]), as: UTF8.self)
+                    textResult[item.spec] = splitLines(text)
+                }
+            }
+            return GitBlobBatch(text: textResult, raw: rawBlobs)
+        }
+
+        let sliceCount = textSlices.count
         let storage = UnsafeMutablePointer<[String]>.allocate(capacity: sliceCount)
         defer {
             storage.deinitialize(count: sliceCount)
@@ -1198,19 +1379,19 @@ public enum DiffLoader {
             let base: UnsafeMutablePointer<[String]>
         }
         let ptr = SendableLinesPtr(base: storage)
-        let slicesSnapshot = slices
+        let slicesSnapshot = textSlices
         DispatchQueue.concurrentPerform(iterations: sliceCount) { idx in
             let range = slicesSnapshot[idx].range
             let text = String(decoding: rawData[range], as: UTF8.self)
             ptr.base.advanced(by: idx).initialize(to: splitLines(text))
         }
 
-        var result: [String: [String]] = [:]
-        result.reserveCapacity(sliceCount)
-        for (idx, item) in slices.enumerated() {
-            result[item.spec] = storage[idx]
+        var textResult: [String: [String]] = [:]
+        textResult.reserveCapacity(sliceCount)
+        for (idx, item) in textSlices.enumerated() {
+            textResult[item.spec] = storage[idx]
         }
-        return result
+        return GitBlobBatch(text: textResult, raw: rawBlobs)
     }
 
     private static func splitLines(_ text: String) -> [String] {
