@@ -27,6 +27,10 @@ private let kCodeGutterWidth: CGFloat = 48.0
 private let kCodeTextLeftPadding: CGFloat = 4.0
 private let kCodeTextRightPadding: CGFloat = 20.0
 
+private func codeRowHeight(for fontSize: CGFloat) -> CGFloat {
+    ceil(fontSize * 1.55)
+}
+
 // MARK: - Custom Scroll View & Container for Synchronized Dual-Pane Horizontal Scrolling
 
 private final class OverlayAwareScroller: NSScroller {
@@ -507,6 +511,7 @@ struct NativeDiffTableView: NSViewRepresentable {
         let tableView = DiffNSTableView()
         tableView.headerView = nil
         tableView.rowSizeStyle = .custom
+        tableView.rowHeight = codeRowHeight(for: fontSize)
         tableView.intercellSpacing = NSSize(width: 0, height: 0)
         tableView.selectionHighlightStyle = .none
         tableView.backgroundColor = UDiffTheme.canvasBg
@@ -777,6 +782,9 @@ struct NativeDiffTableView: NSViewRepresentable {
             lastFindCaseSensitive = findCaseSensitive
 
             if structureChanged || fontChanged {
+                if fontChanged {
+                    tableView?.rowHeight = codeRowHeight(for: fontSize)
+                }
                 if structureChanged {
                     stopAutoscroll()
                     isDraggingSelection = false
@@ -800,9 +808,7 @@ struct NativeDiffTableView: NSViewRepresentable {
                     } else {
                         clearFindHighlights(deferControllerUpdate: true)
                     }
-                    tableView?.reloadData()
-                    tableView?.layoutSubtreeIfNeeded()
-                    rebuildStickyFileSections()
+                    reloadTableAndLayout()
                     updateHorizontalMetrics()
                     scrollToTop()
                     updateStickyHeader(forceContentRefresh: true)
@@ -814,9 +820,7 @@ struct NativeDiffTableView: NSViewRepresentable {
                     } else {
                         clearFindHighlights(deferControllerUpdate: true)
                     }
-                    tableView?.reloadData()
-                    tableView?.layoutSubtreeIfNeeded()
-                    rebuildStickyFileSections()
+                    reloadTableAndLayout()
                     updateHorizontalMetrics()
                     if let scrollView {
                         let clipView = scrollView.contentView
@@ -1035,7 +1039,7 @@ struct NativeDiffTableView: NSViewRepresentable {
                 }
             }
 
-            let codeRowH = ceil(fontSize * 1.55)
+            let codeRowH = codeRowHeight(for: fontSize)
             var currentY: CGFloat = 0
 
             // Top canvas margin
@@ -1135,6 +1139,14 @@ struct NativeDiffTableView: NSViewRepresentable {
             self.fileByID = filesByID
             self.maxExpandedUTF16Length = maxExpandedLen
             self.nonASCIICandidateLines = nonASCIICandidates
+        }
+
+        private func reloadTableAndLayout() {
+            tableView?.reloadData()
+            // Resolve file section row rects before laying out visible row views so
+            // NSTableView does not place row views at stale estimated Y-offsets.
+            rebuildStickyFileSections()
+            tableView?.layoutSubtreeIfNeeded()
         }
 
         private func rebuildStickyFileSections() {
@@ -1950,7 +1962,7 @@ struct NativeDiffTableView: NSViewRepresentable {
             case .fileHeader: return kFileHeaderHeight
             case .binaryPlaceholder: return 44
             case .emptyPlaceholder: return 40
-            case .codeRow: return ceil(fontSize * 1.55)
+            case .codeRow: return codeRowHeight(for: fontSize)
             case .divider: return 30
             case .commentCard(_, let c): return estimatedCommentHeight(c.body)
             case .commentEditor: return kCommentFormRowHeight
