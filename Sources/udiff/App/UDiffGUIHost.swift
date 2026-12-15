@@ -30,6 +30,8 @@ final class UDiffAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate 
         }
     }
 
+    private var pendingBackgroundLaunch = ProcessInfo.processInfo.environment["UDIFF_BACKGROUND"] == "1"
+
     func applicationDidFinishLaunching(_ notification: Notification) {
         hasFinishedLaunching = true
         NSApp.setActivationPolicy(.regular)
@@ -58,7 +60,11 @@ final class UDiffAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate 
             }
         }
 
-        NSApp.activate(ignoringOtherApps: true)
+        if pendingBackgroundLaunch {
+            pendingBackgroundLaunch = false
+        } else {
+            NSApp.activate(ignoringOtherApps: true)
+        }
     }
 
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool {
@@ -102,7 +108,11 @@ final class UDiffAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate 
         let screenFrame = NSScreen.main?.visibleFrame ?? NSRect(x: 0, y: 0, width: 1512, height: 940)
         win.setFrame(screenFrame, display: true)
         win.delegate = self
-        win.makeKeyAndOrderFront(nil)
+        if pendingBackgroundLaunch {
+            win.orderBack(nil)
+        } else {
+            win.makeKeyAndOrderFront(nil)
+        }
         self.window = win
     }
 

@@ -22,7 +22,7 @@ private let kCardHorizontalInset: CGFloat = 10.0
 private let kCardCornerRadius: CGFloat = 8.0
 private let kFileHeaderHeight: CGFloat = 36.0
 private let kStickyShadowHeight: CGFloat = 8.0
-private let kCommentFormRowHeight: CGFloat = 148.0
+private let kCommentFormRowHeight: CGFloat = 176.0
 private let kCodeGutterWidth: CGFloat = 48.0
 private let kCodeTextLeftPadding: CGFloat = 4.0
 private let kCodeTextRightPadding: CGFloat = 20.0
@@ -593,6 +593,14 @@ struct NativeDiffTableView: NSViewRepresentable {
         private weak var tableView: DiffNSTableView?
 
         private var flatRows: [FlatDiffRow] = []
+        private var commentCardRowIndices = IndexSet()
+        private struct CachedCommentHeight {
+            let body: String
+            let paneWidthBucket: Int
+            let height: CGFloat
+        }
+        private var commentHeightCache: [UUID: CachedCommentHeight] = [:]
+        private var lastMeasuredCommentPaneWidth: Int = 0
         private var fileStartRowIndex: [String: Int] = [:]
         private var fileCodeRowRange: [String: ClosedRange<Int>] = [:]
         private var fileYRange: [(fileID: String, minY: CGFloat, maxY: CGFloat)] = []
@@ -1006,6 +1014,7 @@ struct NativeDiffTableView: NSViewRepresentable {
 
         private func rebuildFlatRows() {
             var rows: [FlatDiffRow] = []
+            var commentIndices = IndexSet()
             var startMap: [String: Int] = [:]
             var codeRangeMap: [String: ClosedRange<Int>] = [:]
             var ranges: [(String, CGFloat, CGFloat)] = []
@@ -1096,8 +1105,9 @@ struct NativeDiffTableView: NSViewRepresentable {
                                             rows.append(.commentEditor(file: file, comment: c))
                                             currentY += kCommentFormRowHeight
                                         } else {
+                                            commentIndices.insert(rows.count)
                                             rows.append(.commentCard(file: file, comment: c))
-                                            currentY += estimatedCommentHeight(c.body)
+                                            currentY += measuredCommentHeight(for: c)
                                         }
                                     }
                                 }
@@ -1135,6 +1145,7 @@ struct NativeDiffTableView: NSViewRepresentable {
             // Bottom canvas margin
             rows.append(.fileSpacer)
             self.flatRows = rows
+            self.commentCardRowIndices = commentIndices
             self.fileStartRowIndex = startMap
             self.fileCodeRowRange = codeRangeMap
             self.fileYRange = ranges
@@ -1145,6 +1156,7 @@ struct NativeDiffTableView: NSViewRepresentable {
         }
 
         private func reloadTableAndLayout() {
+            HoverWordBroadcaster.shared.clearHoveredGutter()
             tableView?.reloadData()
             // Resolve file section row rects before laying out visible row views so
             // NSTableView does not place row views at stale estimated Y-offsets.
@@ -1534,8 +1546,32 @@ struct NativeDiffTableView: NSViewRepresentable {
             let pt = tableView.convert(event.locationInWindow, from: nil)
             let rowIdx = tableView.row(at: pt)
             guard rowIdx >= 0, rowIdx < flatRows.count,
-                  case .codeRow(let file, _) = flatRows[rowIdx],
-                  let hit = hitTestCodeArea(tablePoint: pt, rowIndex: rowIdx) else {
+                  case .codeRow(let file, let sbsRow) = flatRows[rowIdx] else {
+                // Clicked outside code row — clear selection
+                if selection != nil {
+                    applySelection(nil)
+                }
+                return false
+            }
+
+            if let gutterSide = hitTestGutter(tablePoint: pt, rowIndex: rowIdx, row: sbsRow) {
+                if selection != nil {
+                    applySelection(nil)
+                }
+                let lineNumber = (gutterSide == .old) ? sbsRow.oldLineNumber : sbsRow.newLineNumber
+                let snippet = (gutterSide == .old) ? (sbsRow.oldText ?? "") : (sbsRow.newText ?? "")
+                if let lineNumber {
+                    session.beginComment(
+                        file: file,
+                        side: gutterSide,
+                        lineNumber: lineNumber,
+                        codeSnippet: snippet
+                    )
+                    return true
+                }
+            }
+
+            guard let hit = hitTestCodeArea(tablePoint: pt, rowIndex: rowIdx) else {
                 // Clicked outside code area — clear selection
                 if selection != nil {
                     applySelection(nil)
@@ -1732,6 +1768,25 @@ struct NativeDiffTableView: NSViewRepresentable {
             autoscrollTimer = nil
         }
 
+        private func hitTestGutter(tablePoint pt: NSPoint, rowIndex: Int, row: SideBySideRow) -> DiffSide? {
+            guard let tableView else { return nil }
+            let cellRect = tableView.frameOfCell(atColumn: 0, row: rowIndex)
+            let xInCell = pt.x - cellRect.minX
+            let cardLeft = kCardHorizontalInset
+            let cardWidth = max(0, cellRect.width - kCardHorizontalInset * 2)
+            let localX = xInCell - cardLeft
+            guard localX >= 0 && localX <= cardWidth else { return nil }
+            let halfW = floor(cardWidth / 2.0)
+
+            if localX >= 0 && localX < kCodeGutterWidth, row.oldLineNumber != nil {
+                return .old
+            }
+            if localX > halfW && localX < halfW + 1 + kCodeGutterWidth, row.newLineNumber != nil {
+                return .new
+            }
+            return nil
+        }
+
         private func hitTestCodeArea(tablePoint pt: NSPoint, rowIndex: Int) -> (side: DiffSide, column: Int)? {
             guard let tableView else { return nil }
             let cellRect = tableView.frameOfCell(atColumn: 0, row: rowIndex)
@@ -1916,9 +1971,47 @@ struct NativeDiffTableView: NSViewRepresentable {
             }
         }
 
-        private func estimatedCommentHeight(_ body: String) -> CGFloat {
-            let lineCount = max(1, body.components(separatedBy: "\n").count + body.count / 90)
-            return CGFloat(44 + lineCount * 17)
+        private func currentCommentPaneWidth() -> CGFloat {
+            let tableWidth = tableView?.bounds.width ?? scrollView?.contentView.bounds.width ?? 900
+            let cardWidth = max(280, tableWidth - kCardHorizontalInset * 2)
+            return floor(cardWidth / 2.0)
+        }
+
+        private func measuredCommentHeight(for comment: ReviewComment) -> CGFloat {
+            let paneWidth = max(180, currentCommentPaneWidth() - 1)
+            let bucket = Int(paneWidth.rounded())
+            lastMeasuredCommentPaneWidth = bucket
+            if let cached = commentHeightCache[comment.id],
+               cached.body == comment.body,
+               cached.paneWidthBucket == bucket {
+                return cached.height
+            }
+            let controller = NSHostingController(rootView: InlineCommentCardView(
+                comment: comment,
+                onEdit: {},
+                onDelete: {}
+            ))
+            let size = controller.sizeThatFits(in: NSSize(width: paneWidth, height: .greatestFiniteMagnitude))
+            let measured = max(56, ceil(size.height))
+            commentHeightCache[comment.id] = CachedCommentHeight(
+                body: comment.body,
+                paneWidthBucket: bucket,
+                height: measured
+            )
+            return measured
+        }
+
+        private func recomputeFileYRangesFromTable() {
+            guard let tableView else { return }
+            let rowCount = min(flatRows.count, tableView.numberOfRows)
+            var updated: [(fileID: String, minY: CGFloat, maxY: CGFloat)] = []
+            updated.reserveCapacity(fileRowSpans.count)
+            for span in fileRowSpans where span.headerRow < rowCount && span.footerRow < rowCount {
+                let minY = tableView.rect(ofRow: span.headerRow).minY
+                let maxY = tableView.rect(ofRow: span.footerRow).maxY
+                updated.append((span.file.id, minY, maxY))
+            }
+            fileYRange = updated
         }
 
         func scrollToFile(id: String) {
@@ -1955,6 +2048,9 @@ struct NativeDiffTableView: NSViewRepresentable {
 
         private func handleScrollBoundsChanged() {
             updateStickyHeader(forceContentRefresh: false)
+            if HoverWordBroadcaster.shared.hasHoveredGutter {
+                HoverWordBroadcaster.shared.refreshHoveredWord(in: tableView?.window)
+            }
 
             guard !isProgrammaticScroll, let scrollView else { return }
             let now = CFAbsoluteTimeGetCurrent()
@@ -1995,7 +2091,7 @@ struct NativeDiffTableView: NSViewRepresentable {
             case .emptyPlaceholder: return 40
             case .codeRow: return codeRowHeight(for: fontSize)
             case .divider: return 30
-            case .commentCard(_, let c): return estimatedCommentHeight(c.body)
+            case .commentCard(_, let c): return measuredCommentHeight(for: c)
             case .commentEditor: return kCommentFormRowHeight
             case .commentComposer: return kCommentFormRowHeight
             case .fileCardFooter: return 8
@@ -2005,6 +2101,13 @@ struct NativeDiffTableView: NSViewRepresentable {
 
         func tableViewColumnDidResize(_ notification: Notification) {
             containerView?.updateStickyHeaderOverlayFrame()
+            guard let tableView, !commentCardRowIndices.isEmpty else { return }
+            let bucket = Int(max(180, currentCommentPaneWidth() - 1).rounded())
+            guard bucket != lastMeasuredCommentPaneWidth else { return }
+            lastMeasuredCommentPaneWidth = bucket
+            tableView.noteHeightOfRows(withIndexesChanged: commentCardRowIndices)
+            recomputeFileYRangesFromTable()
+            updateStickyHeader(forceContentRefresh: false)
         }
 
         func tableView(_ tableView: NSTableView, viewFor tableColumn: NSTableColumn?, row: Int) -> NSView? {
@@ -2109,21 +2212,27 @@ struct NativeDiffTableView: NSViewRepresentable {
                         self?.session.deleteComment(id: comment.id)
                     }
                 ))
-                return host
+                let container = InlineCommentRowCellView()
+                container.configure(side: comment.side, contentView: host)
+                return container
 
             case .commentEditor(_, let comment):
                 let host = NSHostingView(rootView: InlineCommentEditorView(
                     comment: comment,
                     session: session
                 ))
-                return host
+                let container = InlineCommentRowCellView()
+                container.configure(side: comment.side, contentView: host)
+                return container
 
             case .commentComposer(_, let target):
                 let host = NSHostingView(rootView: InlineCommentComposerView(
                     target: target,
                     session: session
                 ))
-                return host
+                let container = InlineCommentRowCellView()
+                container.configure(side: target.side, contentView: host)
+                return container
 
             case .fileCardFooter:
                 let id = NSUserInterfaceItemIdentifier("CardFooterCell")
@@ -2330,6 +2439,7 @@ final class CodeRowCellView: NSView {
     private var hoveredWord: String?
     private var oldHoverMatches: [CharacterRange] = []
     private var newHoverMatches: [CharacterRange] = []
+    private var hoveredGutterSide: DiffSide?
     private var horizontalScrollOffset: CGFloat = 0
 
     private var oldSelectionSlice: DiffRowSelectionSlice?
@@ -2426,6 +2536,10 @@ final class CodeRowCellView: NSView {
 
         if rowChanged {
             self.row = row
+            if self.hoveredGutterSide != nil {
+                HoverWordBroadcaster.shared.clearHoveredGutter(ifRow: self)
+                self.hoveredGutterSide = nil
+            }
             let oText = row.oldText ?? ""
             let nText = row.newText ?? ""
             self.oldHasTabs = oText.contains("\t")
@@ -2513,6 +2627,45 @@ final class CodeRowCellView: NSView {
         if hadAny || !oldHoverMatches.isEmpty || !newHoverMatches.isEmpty {
             needsDisplay = true
         }
+    }
+
+    func gutterSide(atWindowPoint windowPoint: NSPoint) -> DiffSide? {
+        guard let row else { return nil }
+        let p = convert(windowPoint, from: nil)
+        guard p.y >= 0 && p.y <= bounds.height else { return nil }
+        let cardLeft = kCardHorizontalInset
+        let cardWidth = max(0, bounds.width - kCardHorizontalInset * 2)
+        let localX = p.x - cardLeft
+        let halfW = floor(cardWidth / 2.0)
+
+        if localX >= 0 && localX < gutterWidth, row.oldLineNumber != nil {
+            return .old
+        }
+        if localX > halfW && localX < halfW + 1 + gutterWidth, row.newLineNumber != nil {
+            return .new
+        }
+        return nil
+    }
+
+    func setHoveredGutterSide(_ side: DiffSide?) {
+        guard hoveredGutterSide != side else { return }
+        let previous = hoveredGutterSide
+        hoveredGutterSide = side
+        // Only invalidate the specific gutter rect(s) — zero CoreText code redraw!
+        if let previous {
+            setNeedsDisplay(gutterRect(for: previous))
+        }
+        if let side {
+            setNeedsDisplay(gutterRect(for: side))
+        }
+    }
+
+    private func gutterRect(for side: DiffSide) -> NSRect {
+        let cardLeft = kCardHorizontalInset
+        let cardWidth = max(0, bounds.width - kCardHorizontalInset * 2)
+        let halfW = floor(cardWidth / 2.0)
+        let originX = (side == .old) ? cardLeft : (cardLeft + halfW + 1)
+        return NSRect(x: originX, y: 0, width: gutterWidth, height: bounds.height)
     }
 
     private func recomputeHoverMatches() {
@@ -2745,6 +2898,7 @@ final class CodeRowCellView: NSView {
             paneWidth: halfW,
             height: h,
             lineNumber: row.oldLineNumber,
+            isGutterHovered: hoveredGutterSide == .old && row.oldLineNumber != nil,
             originalText: row.oldText,
             expandedText: oldExpanded,
             hasTabs: oldHasTabs,
@@ -2770,6 +2924,7 @@ final class CodeRowCellView: NSView {
             paneWidth: cardWidth - halfW - 1,
             height: h,
             lineNumber: row.newLineNumber,
+            isGutterHovered: hoveredGutterSide == .new && row.newLineNumber != nil,
             originalText: row.newText,
             expandedText: newExpanded,
             hasTabs: newHasTabs,
@@ -2809,6 +2964,7 @@ final class CodeRowCellView: NSView {
         paneWidth: CGFloat,
         height: CGFloat,
         lineNumber: Int?,
+        isGutterHovered: Bool,
         originalText: String?,
         expandedText: String,
         hasTabs: Bool,
@@ -2821,14 +2977,53 @@ final class CodeRowCellView: NSView {
         ctLine: () -> CTLine,
         metrics: FontMetricsCache.Metrics
     ) {
-        // Line number in gutter
+        // Line number & hover "+" Add Comment button in gutter
         if let ln = lineNumber {
             let numStr = String(ln) as NSString
             let numAttrs = metrics.gutterAttrs
             let numSize = numStr.size(withAttributes: numAttrs)
             let numX = originX + gutterWidth - 6 - numSize.width
             let numY = floor((height - numSize.height) / 2.0)
-            numStr.draw(at: NSPoint(x: numX, y: numY), withAttributes: numAttrs)
+
+            if isGutterHovered {
+                // Subtle accent wash on hovered gutter
+                ctx.setFillColor(NSColor.controlAccentColor.withAlphaComponent(0.11).cgColor)
+                ctx.fill(CGRect(x: originX, y: 0, width: gutterWidth, height: height))
+
+                let btnSize = min(15.0, max(12.0, height - 3.0))
+                let btnY = floor((height - btnSize) / 2.0)
+                let leftBtnX = originX + 4.0
+                let fitsAlongsideNumber = (leftBtnX + btnSize + 3.0) <= numX
+                let btnX = fitsAlongsideNumber ? leftBtnX : floor(originX + (gutterWidth - btnSize) / 2.0)
+                let btnRect = CGRect(x: btnX, y: btnY, width: btnSize, height: btnSize)
+
+                // Accent rounded-square button
+                let btnPath = CGPath(roundedRect: btnRect, cornerWidth: 3.5, cornerHeight: 3.5, transform: nil)
+                ctx.setFillColor(NSColor.controlAccentColor.cgColor)
+                ctx.addPath(btnPath)
+                ctx.fillPath()
+
+                // Crisp white "+" glyph drawn via CoreGraphics (zero NSButton/SwiftUI overhead)
+                let cx = btnRect.midX
+                let cy = btnRect.midY
+                let arm = floor(btnSize * 0.27) + 0.5
+                ctx.saveGState()
+                ctx.setStrokeColor(NSColor.white.cgColor)
+                ctx.setLineWidth(1.5)
+                ctx.setLineCap(.round)
+                ctx.move(to: CGPoint(x: cx - arm, y: cy))
+                ctx.addLine(to: CGPoint(x: cx + arm, y: cy))
+                ctx.move(to: CGPoint(x: cx, y: cy - arm))
+                ctx.addLine(to: CGPoint(x: cx, y: cy + arm))
+                ctx.strokePath()
+                ctx.restoreGState()
+
+                if fitsAlongsideNumber {
+                    numStr.draw(at: NSPoint(x: numX, y: numY), withAttributes: numAttrs)
+                }
+            } else {
+                numStr.draw(at: NSPoint(x: numX, y: numY), withAttributes: numAttrs)
+            }
         }
 
         guard let originalText else {
@@ -3140,6 +3335,85 @@ private struct TableDividerButton: View {
     }
 }
 
+// MARK: - Inline Comment Row Container (pixel-aligned inside file card left or right pane)
+
+private final class InlineCommentRowCellView: NSView {
+    private var side: DiffSide = .new
+    private var contentView: NSView?
+
+    override var isFlipped: Bool { true }
+    override var isOpaque: Bool { true }
+
+    func configure(side: DiffSide, contentView: NSView) {
+        self.side = side
+        if self.contentView !== contentView {
+            self.contentView?.removeFromSuperview()
+            self.contentView = contentView
+            addSubview(contentView)
+        }
+        needsLayout = true
+        needsDisplay = true
+    }
+
+    override func layout() {
+        super.layout()
+        guard let contentView else { return }
+        let cardLeft = kCardHorizontalInset
+        let cardWidth = max(0, bounds.width - kCardHorizontalInset * 2)
+        let halfW = floor(cardWidth / 2.0)
+        if side == .old {
+            contentView.frame = NSRect(
+                x: cardLeft + 1,
+                y: 0,
+                width: max(0, halfW - 1),
+                height: bounds.height
+            )
+        } else {
+            contentView.frame = NSRect(
+                x: cardLeft + halfW + 1,
+                y: 0,
+                width: max(0, cardWidth - halfW - 2),
+                height: bounds.height
+            )
+        }
+    }
+
+    override func draw(_ dirtyRect: NSRect) {
+        guard let ctx = NSGraphicsContext.current?.cgContext else { return }
+        let h = bounds.height
+        let cardLeft = kCardHorizontalInset
+        let cardWidth = max(0, bounds.width - kCardHorizontalInset * 2)
+        let halfW = floor(cardWidth / 2.0)
+
+        // Outer canvas margins
+        ctx.setFillColor(UDiffTheme.canvasBg.cgColor)
+        ctx.fill(bounds)
+
+        // File card interior background
+        let cardRect = CGRect(x: cardLeft, y: 0, width: cardWidth, height: h)
+        ctx.setFillColor(NSColor.textBackgroundColor.cgColor)
+        ctx.fill(cardRect)
+
+        // Continue the gutter strip on the opposite (non-commented) pane so the grid stays unbroken
+        let gutterBg = NSColor.controlBackgroundColor.withAlphaComponent(0.35).cgColor
+        ctx.setFillColor(gutterBg)
+        if side == .old {
+            ctx.fill(CGRect(x: cardLeft + halfW + 1, y: 0, width: kCodeGutterWidth, height: h))
+        } else {
+            ctx.fill(CGRect(x: cardLeft, y: 0, width: kCodeGutterWidth, height: h))
+        }
+
+        // Center 1px vertical divider
+        ctx.setFillColor(NSColor.separatorColor.withAlphaComponent(0.6).cgColor)
+        ctx.fill(CGRect(x: cardLeft + halfW, y: 0, width: 1, height: h))
+
+        // Left & right 1px file card borders (unbroken)
+        ctx.setFillColor(UDiffTheme.cardBorder.cgColor)
+        ctx.fill(CGRect(x: cardLeft, y: 0, width: 1, height: h))
+        ctx.fill(CGRect(x: cardLeft + cardWidth - 1, y: 0, width: 1, height: h))
+    }
+}
+
 // MARK: - Inline Comment SwiftUI Subviews (mounted only on commented lines)
 
 private struct InlineCommentCardView: View {
@@ -3148,16 +3422,16 @@ private struct InlineCommentCardView: View {
     let onDelete: () -> Void
 
     var body: some View {
-        HStack(alignment: .top, spacing: 10) {
+        HStack(alignment: .top, spacing: 8) {
             Image(systemName: "text.bubble.fill")
-                .font(.system(size: 12))
+                .font(.system(size: 11.5))
                 .foregroundStyle(Color.accentColor)
                 .padding(.top, 2)
 
-            VStack(alignment: .leading, spacing: 3) {
-                HStack(spacing: 8) {
+            VStack(alignment: .leading, spacing: 5) {
+                HStack(spacing: 6) {
                     Text("\(comment.side == .old ? "Old" : "New") line \(comment.lineNumber)")
-                        .font(.system(size: 11, weight: .semibold, design: .monospaced))
+                        .font(.system(size: 10.5, weight: .semibold, design: .monospaced))
                         .foregroundStyle(.secondary)
                     Spacer()
                     Button(action: onEdit) {
@@ -3176,19 +3450,22 @@ private struct InlineCommentCardView: View {
                     .help("Delete comment")
                 }
 
-                Text(comment.body)
-                    .font(.system(size: 12))
-                    .textSelection(.enabled)
+                MarkdownCommentBodyView(bodyText: comment.body)
             }
         }
-        .padding(10)
-        .background(Color(nsColor: .textBackgroundColor), in: RoundedRectangle(cornerRadius: 8))
-        .overlay(
-            RoundedRectangle(cornerRadius: 8)
-                .stroke(Color.accentColor.opacity(0.35), lineWidth: 1)
+        .padding(.horizontal, 10)
+        .padding(.vertical, 9)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(
+            Color(nsColor: .controlBackgroundColor).opacity(0.65),
+            in: RoundedRectangle(cornerRadius: 7, style: .continuous)
         )
-        .padding(.horizontal, 16)
-        .padding(.vertical, 4)
+        .overlay(
+            RoundedRectangle(cornerRadius: 7, style: .continuous)
+                .stroke(Color.accentColor.opacity(0.32), lineWidth: 1)
+        )
+        .padding(.horizontal, 10)
+        .padding(.vertical, 5)
     }
 }
 
@@ -3199,53 +3476,59 @@ private struct InlineCommentFormView: View {
     let onCancel: () -> Void
     let onSave: () -> Void
 
-    @FocusState private var isEditorFocused: Bool
-
     var body: some View {
-        VStack(alignment: .leading, spacing: 8) {
+        VStack(alignment: .leading, spacing: 7) {
             HStack {
                 Text(headerText)
-                    .font(.system(size: 11.5, weight: .semibold))
+                    .font(.system(size: 11, weight: .semibold))
                     .foregroundStyle(.secondary)
                 Spacer()
                 Text("⌘↩ to save")
-                    .font(.system(size: 10.5))
+                    .font(.system(size: 10))
                     .foregroundStyle(.tertiary)
             }
 
-            TextEditor(text: $text)
-                .focused($isEditorFocused)
-                .font(.system(size: 12))
-                .frame(minHeight: 54, maxHeight: 80)
-                .scrollContentBackground(.hidden)
-                .padding(6)
-                .background(Color(nsColor: .textBackgroundColor), in: RoundedRectangle(cornerRadius: 6))
-                .overlay(
-                    RoundedRectangle(cornerRadius: 6)
-                        .stroke(Color(nsColor: .separatorColor), lineWidth: 1)
-                )
+            MarkdownCommentEditor(
+                text: $text,
+                onSave: {
+                    if !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                        onSave()
+                    }
+                },
+                onCancel: onCancel
+            )
+            .frame(minHeight: 74, maxHeight: 96)
+            .padding(2)
+            .background(Color(nsColor: .textBackgroundColor), in: RoundedRectangle(cornerRadius: 6, style: .continuous))
+            .overlay(
+                RoundedRectangle(cornerRadius: 6, style: .continuous)
+                    .stroke(Color(nsColor: .separatorColor), lineWidth: 1)
+            )
 
-            HStack {
+            HStack(spacing: 8) {
                 Spacer()
                 Button("Cancel", action: onCancel)
-                    .keyboardShortcut(.escape, modifiers: [])
+                    .controlSize(.small)
                 Button(saveButtonTitle, action: onSave)
                     .buttonStyle(.borderedProminent)
+                    .controlSize(.small)
                     .disabled(text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
                     .keyboardShortcut(.return, modifiers: .command)
             }
         }
-        .padding(10)
-        .background(Color(nsColor: .windowBackgroundColor), in: RoundedRectangle(cornerRadius: 8))
-        .overlay(
-            RoundedRectangle(cornerRadius: 8)
-                .stroke(Color.accentColor.opacity(0.5), lineWidth: 1)
+        .padding(.horizontal, 10)
+        .padding(.vertical, 9)
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+        .background(
+            Color(nsColor: .controlBackgroundColor).opacity(0.75),
+            in: RoundedRectangle(cornerRadius: 7, style: .continuous)
         )
-        .padding(.horizontal, 16)
-        .padding(.vertical, 4)
-        .onAppear {
-            isEditorFocused = true
-        }
+        .overlay(
+            RoundedRectangle(cornerRadius: 7, style: .continuous)
+                .stroke(Color.accentColor.opacity(0.45), lineWidth: 1)
+        )
+        .padding(.horizontal, 10)
+        .padding(.vertical, 5)
     }
 }
 
@@ -3255,7 +3538,7 @@ private struct InlineCommentComposerView: View {
 
     var body: some View {
         InlineCommentFormView(
-            headerText: "Add review comment on \(target.side == .old ? "old" : "new") line \(target.lineNumber)",
+            headerText: "Comment on \(target.side == .old ? "old" : "new") line \(target.lineNumber)",
             saveButtonTitle: "Add Comment",
             text: $session.commentDraftText,
             onCancel: { session.cancelDraftComment() },
@@ -3270,7 +3553,7 @@ private struct InlineCommentEditorView: View {
 
     var body: some View {
         InlineCommentFormView(
-            headerText: "Edit review comment on \(comment.side == .old ? "old" : "new") line \(comment.lineNumber)",
+            headerText: "Edit comment on \(comment.side == .old ? "old" : "new") line \(comment.lineNumber)",
             saveButtonTitle: "Save",
             text: $session.editingCommentDraftText,
             onCancel: { session.cancelEditingComment() },

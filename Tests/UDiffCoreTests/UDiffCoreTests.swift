@@ -1987,4 +1987,76 @@ final class UDiffCoreTests: XCTestCase {
 
         wait(for: [loopExited], timeout: 2.0)
     }
+
+    // MARK: - Comment Markdown Parser
+
+    func testCommentMarkdownParserInlineStyles() {
+        let text = "hello *world* and **strong** and _italic_ and ~~old~~ and `code`"
+        let spans = CommentMarkdownParser.parse(text)
+        let ns = text as NSString
+
+        XCTAssertEqual(spans.count, 5)
+
+        XCTAssertEqual(spans[0].kind, .bold)
+        XCTAssertEqual(ns.substring(with: NSRange(location: spans[0].contentRange.location, length: spans[0].contentRange.length)), "world")
+        XCTAssertEqual(ns.substring(with: NSRange(location: spans[0].openDelimiterRange.location, length: spans[0].openDelimiterRange.length)), "*")
+        XCTAssertEqual(ns.substring(with: NSRange(location: spans[0].closeDelimiterRange.location, length: spans[0].closeDelimiterRange.length)), "*")
+
+        XCTAssertEqual(spans[1].kind, .bold)
+        XCTAssertEqual(ns.substring(with: NSRange(location: spans[1].contentRange.location, length: spans[1].contentRange.length)), "strong")
+
+        XCTAssertEqual(spans[2].kind, .italic)
+        XCTAssertEqual(ns.substring(with: NSRange(location: spans[2].contentRange.location, length: spans[2].contentRange.length)), "italic")
+
+        XCTAssertEqual(spans[3].kind, .strikethrough)
+        XCTAssertEqual(ns.substring(with: NSRange(location: spans[3].contentRange.location, length: spans[3].contentRange.length)), "old")
+
+        XCTAssertEqual(spans[4].kind, .inlineCode)
+        XCTAssertEqual(ns.substring(with: NSRange(location: spans[4].contentRange.location, length: spans[4].contentRange.length)), "code")
+    }
+
+    func testCommentMarkdownParserAvoidsFalsePositives() {
+        // Math multiplication, snake_case identifiers, *args/**kwargs, intra-word asterisks, unclosed delimiters, and markdown inside inline code
+        let text = "2 * 3 * 4, my_var_name, *args, **kwargs, foo*bar*baz, *unclosed, `*not bold* _not italic_`"
+        let spans = CommentMarkdownParser.parse(text)
+        let ns = text as NSString
+
+        XCTAssertEqual(spans.count, 1)
+        XCTAssertEqual(spans[0].kind, .inlineCode)
+        XCTAssertEqual(ns.substring(with: NSRange(location: spans[0].contentRange.location, length: spans[0].contentRange.length)), "*not bold* _not italic_")
+    }
+
+    func testCommentMarkdownParserFencedCodeBlockAndMixedText() {
+        let text = """
+        Check *this*:
+        ```swift
+        let x = a * b
+        let my_var = `raw`
+        ```
+        Then `done`!
+        """
+        let spans = CommentMarkdownParser.parse(text)
+        let ns = text as NSString
+
+        XCTAssertEqual(spans.count, 3)
+        XCTAssertEqual(spans[0].kind, .bold)
+        XCTAssertEqual(ns.substring(with: NSRange(location: spans[0].contentRange.location, length: spans[0].contentRange.length)), "this")
+
+        XCTAssertEqual(spans[1].kind, .codeBlock(language: "swift"))
+        XCTAssertEqual(
+            ns.substring(with: NSRange(location: spans[1].contentRange.location, length: spans[1].contentRange.length)),
+            "let x = a * b\nlet my_var = `raw`"
+        )
+        XCTAssertEqual(
+            ns.substring(with: NSRange(location: spans[1].openDelimiterRange.location, length: spans[1].openDelimiterRange.length)),
+            "```swift"
+        )
+        XCTAssertEqual(
+            ns.substring(with: NSRange(location: spans[1].closeDelimiterRange.location, length: spans[1].closeDelimiterRange.length)),
+            "```"
+        )
+
+        XCTAssertEqual(spans[2].kind, .inlineCode)
+        XCTAssertEqual(ns.substring(with: NSRange(location: spans[2].contentRange.location, length: spans[2].contentRange.length)), "done")
+    }
 }

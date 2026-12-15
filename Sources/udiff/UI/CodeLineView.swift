@@ -11,6 +11,8 @@ final class HoverWordBroadcaster {
     static let shared = HoverWordBroadcaster()
 
     private(set) var currentWord: String?
+    private weak var hoveredGutterRow: CodeRowCellView?
+    private var hoveredGutterSide: DiffSide?
     private let views = NSHashTable<CodeLineNSView>.weakObjects()
     private let rowViews = NSHashTable<CodeRowCellView>.weakObjects()
     private var monitorInstalled = false
@@ -33,6 +35,10 @@ final class HoverWordBroadcaster {
 
     func unregisterRow(_ view: CodeRowCellView) {
         rowViews.remove(view)
+        if hoveredGutterRow === view {
+            hoveredGutterRow = nil
+            hoveredGutterSide = nil
+        }
     }
 
     private func installMonitorIfNeeded() {
@@ -42,10 +48,12 @@ final class HoverWordBroadcaster {
         NSEvent.addLocalMonitorForEvents(matching: [.mouseMoved, .mouseExited]) { [weak self] event in
             guard let self else { return event }
             if event.type == .mouseExited {
+                self.setHoveredGutter(row: nil, side: nil)
                 self.setHoveredWord(nil)
                 return event
             }
             guard let window = event.window else {
+                self.setHoveredGutter(row: nil, side: nil)
                 self.setHoveredWord(nil)
                 return event
             }
@@ -59,18 +67,53 @@ final class HoverWordBroadcaster {
         updateHoveredWord(atWindowPoint: window.mouseLocationOutsideOfEventStream, in: window)
     }
 
+    var hasHoveredGutter: Bool { hoveredGutterRow != nil }
+
+    func clearHoveredGutter() {
+        setHoveredGutter(row: nil, side: nil)
+    }
+
+    func clearHoveredGutter(ifRow row: CodeRowCellView) {
+        if hoveredGutterRow === row {
+            setHoveredGutter(row: nil, side: nil)
+        }
+    }
+
     private func updateHoveredWord(atWindowPoint loc: NSPoint, in window: NSWindow) {
         guard let contentView = window.contentView else {
+            setHoveredGutter(row: nil, side: nil)
             setHoveredWord(nil)
             return
         }
-        if let hitRow = contentView.hitTest(loc) as? CodeRowCellView {
-            setHoveredWord(hitRow.wordAtWindowPoint(loc))
-        } else if let hit = contentView.hitTest(loc) as? CodeLineNSView {
+        let hitView = contentView.hitTest(loc)
+        if let hitRow = hitView as? CodeRowCellView {
+            let gutterSide = hitRow.gutterSide(atWindowPoint: loc)
+            setHoveredGutter(row: gutterSide != nil ? hitRow : nil, side: gutterSide)
+            if gutterSide != nil {
+                setHoveredWord(nil)
+            } else {
+                setHoveredWord(hitRow.wordAtWindowPoint(loc))
+            }
+        } else if let hit = hitView as? CodeLineNSView {
+            setHoveredGutter(row: nil, side: nil)
             setHoveredWord(hit.wordAtWindowPoint(loc))
-        } else if currentWord != nil {
-            setHoveredWord(nil)
+        } else {
+            setHoveredGutter(row: nil, side: nil)
+            if currentWord != nil {
+                setHoveredWord(nil)
+            }
         }
+    }
+
+    private func setHoveredGutter(row: CodeRowCellView?, side: DiffSide?) {
+        guard hoveredGutterRow !== row || hoveredGutterSide != side else { return }
+        let previousRow = hoveredGutterRow
+        hoveredGutterRow = row
+        hoveredGutterSide = side
+        if previousRow !== row {
+            previousRow?.setHoveredGutterSide(nil)
+        }
+        row?.setHoveredGutterSide(side)
     }
 
     func setHoveredWord(_ word: String?) {
