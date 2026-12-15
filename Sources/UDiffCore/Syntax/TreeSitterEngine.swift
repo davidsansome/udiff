@@ -582,3 +582,73 @@ public enum WordMatcher {
         return results
     }
 }
+
+/// Tracks hovered vs. click-pinned word highlight state.
+/// When a word is pinned, it remains the active highlight across mouse moves,
+/// pointer exits, and scrolling until unpinned or replaced by clicking another word.
+public struct WordHighlightState: Sendable, Equatable {
+    public private(set) var hoveredWord: String?
+    public private(set) var pinnedWord: String?
+
+    public var activeWord: String? {
+        pinnedWord ?? hoveredWord
+    }
+
+    public var isPinned: Bool {
+        pinnedWord != nil
+    }
+
+    public init(hoveredWord: String? = nil, pinnedWord: String? = nil) {
+        self.hoveredWord = hoveredWord
+        self.pinnedWord = pinnedWord
+    }
+
+    /// Updates the hovered word without disturbing any active pin.
+    /// Returns `true` if `activeWord` changed.
+    @discardableResult
+    public mutating func setHoveredWord(_ word: String?) -> Bool {
+        let previous = activeWord
+        hoveredWord = (word?.isEmpty == true) ? nil : word
+        return activeWord != previous
+    }
+
+    /// Pins `word` (replacing any previously pinned word).
+    /// Passing `nil` or an empty string unpins and clears hover (clicking empty space).
+    /// Returns `true` if `activeWord` changed.
+    @discardableResult
+    public mutating func clickWord(_ word: String?) -> Bool {
+        let previous = activeWord
+        if let word, !word.isEmpty {
+            pinnedWord = word
+            hoveredWord = word
+        } else {
+            pinnedWord = nil
+            hoveredWord = nil
+        }
+        return activeWord != previous
+    }
+
+    /// Unpins any pinned word. When `clearHover` is `true` (e.g. clicking empty space),
+    /// hover is also cleared; when `false` (e.g. pressing Escape), any word currently
+    /// under the pointer becomes active immediately.
+    /// Returns `true` if `activeWord` changed.
+    @discardableResult
+    public mutating func unpin(clearHover: Bool = true) -> Bool {
+        let previous = activeWord
+        pinnedWord = nil
+        if clearHover {
+            hoveredWord = nil
+        }
+        return activeWord != previous
+    }
+
+    /// Clears both pinned and hovered words (e.g. switching documents or drag-selecting text).
+    /// Returns `true` if `activeWord` changed.
+    @discardableResult
+    public mutating func clearAll() -> Bool {
+        let previous = activeWord
+        pinnedWord = nil
+        hoveredWord = nil
+        return activeWord != previous
+    }
+}

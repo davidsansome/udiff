@@ -10,7 +10,9 @@ import UDiffCore
 final class HoverWordBroadcaster {
     static let shared = HoverWordBroadcaster()
 
-    private(set) var currentWord: String?
+    private var state = WordHighlightState()
+    var currentWord: String? { state.activeWord }
+    var isPinned: Bool { state.isPinned }
     private weak var hoveredGutterRow: CodeRowCellView?
     private var hoveredGutterSide: DiffSide?
     private let views = NSHashTable<CodeLineNSView>.weakObjects()
@@ -99,9 +101,7 @@ final class HoverWordBroadcaster {
             setHoveredWord(hit.wordAtWindowPoint(loc))
         } else {
             setHoveredGutter(row: nil, side: nil)
-            if currentWord != nil {
-                setHoveredWord(nil)
-            }
+            setHoveredWord(nil)
         }
     }
 
@@ -117,11 +117,32 @@ final class HoverWordBroadcaster {
     }
 
     func setHoveredWord(_ word: String?) {
-        guard currentWord != word else { return }
-        let previous = currentWord
-        currentWord = word
+        let previous = state.activeWord
+        guard state.setHoveredWord(word) else { return }
+        broadcast(state.activeWord, previousWord: previous)
+    }
+
+    func pinWord(_ word: String) {
+        let previous = state.activeWord
+        guard state.clickWord(word) else { return }
+        broadcast(state.activeWord, previousWord: previous)
+    }
+
+    func unpinWord(clearHover: Bool = true) {
+        let previous = state.activeWord
+        guard state.unpin(clearHover: clearHover) else { return }
+        broadcast(state.activeWord, previousWord: previous)
+    }
+
+    func clearAll() {
+        let previous = state.activeWord
+        guard state.clearAll() else { return }
+        broadcast(state.activeWord, previousWord: previous)
+    }
+
+    private func broadcast(_ word: String?, previousWord: String?) {
         for view in views.allObjects {
-            view.applyHoveredWord(word, previousWord: previous)
+            view.applyHoveredWord(word, previousWord: previousWord)
         }
         for rowView in rowViews.allObjects {
             rowView.applyHoveredWord(word)
@@ -276,6 +297,7 @@ final class CodeLineNSView: NSView {
             self.text = text
             self.hasTabs = text.contains("\t")
             self.expandedText = hasTabs ? text.replacingOccurrences(of: "\t", with: "    ") : text
+            self.hoveredWord = HoverWordBroadcaster.shared.currentWord
             if let word = hoveredWord, expandedText.contains(word) {
                 self.hoveredMatches = WordMatcher.occurrences(of: word, in: expandedText)
             } else {

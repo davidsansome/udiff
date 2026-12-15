@@ -1508,6 +1508,10 @@ struct NativeDiffTableView: NSViewRepresentable {
                 applySelection(nil)
                 return true
             }
+            if HoverWordBroadcaster.shared.isPinned {
+                HoverWordBroadcaster.shared.unpinWord(clearHover: false)
+                return true
+            }
             return false
         }
 
@@ -1575,10 +1579,11 @@ struct NativeDiffTableView: NSViewRepresentable {
             let rowIdx = tableView.row(at: pt)
             guard rowIdx >= 0, rowIdx < flatRows.count,
                   case .codeRow(let file, let sbsRow) = flatRows[rowIdx] else {
-                // Clicked outside code row — clear selection
+                // Clicked outside code row — clear selection and unpin any highlighted word
                 if selection != nil {
                     applySelection(nil)
                 }
+                HoverWordBroadcaster.shared.unpinWord()
                 return false
             }
 
@@ -1600,15 +1605,15 @@ struct NativeDiffTableView: NSViewRepresentable {
             }
 
             guard let hit = hitTestCodeArea(tablePoint: pt, rowIndex: rowIdx) else {
-                // Clicked outside code area — clear selection
+                // Clicked outside code area — clear selection and unpin any highlighted word
                 if selection != nil {
                     applySelection(nil)
                 }
+                HoverWordBroadcaster.shared.unpinWord()
                 return false
             }
 
             tableView.window?.makeFirstResponder(tableView)
-            HoverWordBroadcaster.shared.setHoveredWord(nil)
 
             let pos = DiffTextPosition(rowIndex: rowIdx, column: hit.column)
             let clickCount = event.clickCount
@@ -1617,6 +1622,7 @@ struct NativeDiffTableView: NSViewRepresentable {
                let existing = selection,
                existing.fileID == file.id,
                existing.side == hit.side {
+                HoverWordBroadcaster.shared.clearAll()
                 let extended = DiffTextSelection(
                     fileID: existing.fileID,
                     side: existing.side,
@@ -1649,6 +1655,7 @@ struct NativeDiffTableView: NSViewRepresentable {
             }
 
             if clickCount >= 3 {
+                HoverWordBroadcaster.shared.clearAll()
                 let len = expandedLength(ofRow: rowIdx, side: hit.side)
                 let lineSel = DiffTextSelection(
                     fileID: file.id,
@@ -1661,6 +1668,15 @@ struct NativeDiffTableView: NSViewRepresentable {
                 lastDragWindowPoint = event.locationInWindow
                 applySelection(lineSel)
                 return true
+            }
+
+            // Single click in code area: pin the clicked word, or unpin if clicking empty space.
+            let clickedWord = (tableView.view(atColumn: 0, row: rowIdx, makeIfNecessary: false) as? CodeRowCellView)?
+                .wordAtWindowPoint(event.locationInWindow)
+            if let clickedWord {
+                HoverWordBroadcaster.shared.pinWord(clickedWord)
+            } else {
+                HoverWordBroadcaster.shared.unpinWord()
             }
 
             let newSel = DiffTextSelection(fileID: file.id, side: hit.side, anchor: pos, head: pos)
@@ -1739,6 +1755,10 @@ struct NativeDiffTableView: NSViewRepresentable {
                         head: DiffTextPosition(rowIndex: pos.rowIndex, column: targetLen)
                     )
                 }
+            }
+
+            if case .character = dragMode, !updated.isEmpty {
+                HoverWordBroadcaster.shared.clearAll()
             }
 
             applySelection(updated)
@@ -2704,6 +2724,7 @@ final class CodeRowCellView: NSView {
             self.newHasTabs = nText.contains("\t")
             self.oldExpanded = oldHasTabs ? TabExpansion.expand(oText) : oText
             self.newExpanded = newHasTabs ? TabExpansion.expand(nText) : nText
+            self.hoveredWord = HoverWordBroadcaster.shared.currentWord
             recomputeHoverMatches()
         }
         self.oldTokens = oldTokens
@@ -2926,6 +2947,59 @@ final class CodeRowCellView: NSView {
         return max(0, min(charIdx, maxLen - 1))
     }
 
+    /// Returns the UTF-16 character index directly under `xInRow`, or `nil` if `xInRow`
+    /// falls outside the rendered text bounds (e.g. empty space past the end of the line).
+    func hitCharacterIndex(forLocalX xInRow: CGFloat, side: DiffSide) -> Int? {
+        let cardLeft = kCardHorizontalInset
+        let cardWidth = max(0, bounds.width - kCardHorizontalInset * 2)
+        let halfW = floor(cardWidth / 2.0)
+        let codeOriginX = (side == .old)
+            ? (cardLeft + gutterWidth + textLeftPadding - horizontalScrollOffset)
+            : (cardLeft + halfW + 1 + gutterWidth + textLeftPadding - horizontalScrollOffset)
+        let expanded = (side == .old) ? oldExpanded : newExpanded
+        let maxLen = (expanded as NSString).length
+        guard maxLen > 0 else { return nil }
+
+        let relX = xInRow - codeOriginX
+        guard relX >= 0 else { return nil }
+
+        let line: CTLine
+        if side == .old {
+            if let cached = cachedOldCTLine {
+                line = cached
+            } else {
+                let built = buildCTLine(expanded: oldExpanded, original: row?.oldText ?? "", hasTabs: oldHasTabs, tokens: oldTokens)
+                cachedOldCTLine = built
+                line = built
+            }
+        } else {
+            if let cached = cachedNewCTLine {
+                line = cached
+            } else {
+                let built = buildCTLine(expanded: newExpanded, original: row?.newText ?? "", hasTabs: newHasTabs, tokens: newTokens)
+                cachedNewCTLine = built
+                line = built
+            }
+        }
+
+        let lineWidth = CTLineGetOffsetForStringIndex(line, maxLen, nil)
+        guard relX < lineWidth else { return nil }
+
+        let idx = CTLineGetStringIndexForPosition(line, CGPoint(x: relX, y: 0))
+        if idx == kCFNotFound {
+            let advance = FontMetricsCache.metrics(for: fontSize).advance
+            guard advance > 0 else { return nil }
+            let col = Int(floor(relX / advance))
+            return (col >= 0 && col < maxLen) ? col : nil
+        }
+        var charIdx = idx
+        if charIdx > 0 && CTLineGetOffsetForStringIndex(line, charIdx, nil) > relX {
+            charIdx -= 1
+        }
+        guard charIdx >= 0 && charIdx < maxLen else { return nil }
+        return charIdx
+    }
+
     func wordAtWindowPoint(_ windowPoint: NSPoint) -> String? {
         let p = convert(windowPoint, from: nil)
         let cardLeft = kCardHorizontalInset
@@ -2936,13 +3010,11 @@ final class CodeRowCellView: NSView {
 
         if localX < halfW {
             guard localX >= gutterWidth else { return nil }
-            guard (localX - gutterWidth) - textLeftPadding + horizontalScrollOffset >= 0 else { return nil }
-            let col = characterIndex(forLocalX: p.x, side: .old)
+            guard let col = hitCharacterIndex(forLocalX: p.x, side: .old) else { return nil }
             return WordMatcher.word(atUTF16Offset: col, in: oldExpanded)
         } else if localX >= halfW + 1.0 {
             guard localX >= halfW + 1.0 + gutterWidth else { return nil }
-            guard (localX - halfW - 1.0 - gutterWidth) - textLeftPadding + horizontalScrollOffset >= 0 else { return nil }
-            let col = characterIndex(forLocalX: p.x, side: .new)
+            guard let col = hitCharacterIndex(forLocalX: p.x, side: .new) else { return nil }
             return WordMatcher.word(atUTF16Offset: col, in: newExpanded)
         } else {
             return nil

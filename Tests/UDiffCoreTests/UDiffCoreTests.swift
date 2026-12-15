@@ -222,6 +222,67 @@ final class UDiffCoreTests: XCTestCase {
         XCTAssertEqual(occurrences[1], CharacterRange(location: 40, length: 10))
     }
 
+    func testWordHighlightStateHoverPinUnpinAndSwitch() {
+        var state = WordHighlightState()
+        XCTAssertNil(state.activeWord)
+        XCTAssertFalse(state.isPinned)
+
+        // Hover highlights when unpinned
+        XCTAssertTrue(state.setHoveredWord("totalCount"))
+        XCTAssertEqual(state.activeWord, "totalCount")
+        XCTAssertFalse(state.isPinned)
+
+        // Moving off clears hover when unpinned
+        XCTAssertTrue(state.setHoveredWord(nil))
+        XCTAssertNil(state.activeWord)
+
+        // Clicking a word pins it
+        XCTAssertTrue(state.clickWord("totalCount"))
+        XCTAssertTrue(state.isPinned)
+        XCTAssertEqual(state.activeWord, "totalCount")
+
+        // Moving mouse off, hovering a different word, or scrolling keeps pinned word active
+        XCTAssertFalse(state.setHoveredWord(nil))
+        XCTAssertEqual(state.activeWord, "totalCount")
+        XCTAssertFalse(state.setHoveredWord("otherSymbol"))
+        XCTAssertEqual(state.activeWord, "totalCount")
+        XCTAssertTrue(state.isPinned)
+
+        // Clicking the same word keeps it pinned without redundant change
+        XCTAssertFalse(state.clickWord("totalCount"))
+        XCTAssertTrue(state.isPinned)
+        XCTAssertEqual(state.activeWord, "totalCount")
+
+        // Clicking a different word unpins the first and pins the new one
+        XCTAssertTrue(state.clickWord("otherSymbol"))
+        XCTAssertTrue(state.isPinned)
+        XCTAssertEqual(state.pinnedWord, "otherSymbol")
+        XCTAssertEqual(state.activeWord, "otherSymbol")
+
+        // Clicking empty space unpins and clears highlight
+        XCTAssertTrue(state.clickWord(nil))
+        XCTAssertFalse(state.isPinned)
+        XCTAssertNil(state.activeWord)
+
+        // Hovering resumes normally after unpinning
+        XCTAssertTrue(state.setHoveredWord("freshWord"))
+        XCTAssertEqual(state.activeWord, "freshWord")
+
+        // Unpin with clearHover: false (Escape) reveals underlying hovered word
+        XCTAssertFalse(state.clickWord("freshWord"))
+        XCTAssertFalse(state.setHoveredWord("underCursor"))
+        XCTAssertEqual(state.activeWord, "freshWord")
+        XCTAssertTrue(state.unpin(clearHover: false))
+        XCTAssertFalse(state.isPinned)
+        XCTAssertEqual(state.activeWord, "underCursor")
+
+        // clearAll clears both pin and hover
+        XCTAssertFalse(state.clickWord("underCursor"))
+        XCTAssertTrue(state.clearAll())
+        XCTAssertFalse(state.isPinned)
+        XCTAssertNil(state.activeWord)
+    }
+
     // MARK: - Local Git Repo Loading
 
     func testLoadLocalGitCommitAndRange() throws {

@@ -310,7 +310,7 @@ final class DiffSession: Identifiable {
         self.documentRevision += 1
         self.activeDocRevisionCounter.set(self.documentRevision)
         self.highlightRevision += 1
-        HoverWordBroadcaster.shared.setHoveredWord(nil)
+        HoverWordBroadcaster.shared.clearAll()
         // Finish any unhighlighted or partially highlighted files
         prehighlightAllFiles(contextLines: contextLines)
         ensureAllFilesFullHighlighted(qos: .utility)
@@ -336,7 +336,7 @@ final class DiffSession: Identifiable {
         self.inFlightFullHighlightIDs = []
         self.documentRevision += 1
         self.activeDocRevisionCounter.set(self.documentRevision)
-        HoverWordBroadcaster.shared.setHoveredWord(nil)
+        HoverWordBroadcaster.shared.clearAll()
         prehighlightAllFiles(contextLines: contextLines)
         preloadAdjacentCommits(contextLines: contextLines)
     }
