@@ -374,10 +374,32 @@ final class DiffScrollContainerView: NSView {
         let availableHeight = max(0, contentFrameInContainer.height - topInset)
         let overlayHeight = min(kFileHeaderHeight + kStickyShadowHeight, availableHeight)
         let topY = contentFrameInContainer.maxY - topInset
+
+        // Match the horizontal span of column 0's cells (including NSTableView's
+        // `.inset` style margins on macOS) so the sticky header aligns identically
+        // with inline file headers and file cards.
+        var overlayMinX = contentFrameInContainer.minX
+        var overlayWidth = contentFrameInContainer.width
+        if let tableView = scrollView.documentView as? NSTableView,
+           tableView.numberOfColumns > 0,
+           tableView.numberOfRows > 0 {
+            let cellRect = tableView.frameOfCell(atColumn: 0, row: 0)
+            if cellRect.width > 0 {
+                let cellFrameInContainer = convert(cellRect, from: tableView)
+                let clampedMinX = max(contentFrameInContainer.minX, cellFrameInContainer.minX)
+                let clampedMaxX = min(contentFrameInContainer.maxX, cellFrameInContainer.maxX)
+                let clampedWidth = max(0, clampedMaxX - clampedMinX)
+                if clampedWidth > 0 {
+                    overlayMinX = clampedMinX
+                    overlayWidth = clampedWidth
+                }
+            }
+        }
+
         let targetFrame = NSRect(
-            x: contentFrameInContainer.minX,
+            x: overlayMinX,
             y: topY - overlayHeight,
-            width: contentFrameInContainer.width,
+            width: overlayWidth,
             height: overlayHeight
         )
         if stickyHeaderOverlay.frame != targetFrame {
@@ -1936,6 +1958,10 @@ struct NativeDiffTableView: NSViewRepresentable {
             case .fileCardFooter: return 8
             case .fileSpacer: return 14
             }
+        }
+
+        func tableViewColumnDidResize(_ notification: Notification) {
+            containerView?.updateStickyHeaderOverlayFrame()
         }
 
         func tableView(_ tableView: NSTableView, viewFor tableColumn: NSTableColumn?, row: Int) -> NSView? {
