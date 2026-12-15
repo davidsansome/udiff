@@ -10,6 +10,7 @@ final class UDiffAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate 
     private let initialRequest: IPCRequest?
     private var hasFinishedLaunching = false
     private let isIsolatedBackground = ProcessInfo.processInfo.environment["UDIFF_BACKGROUND"] == "1"
+    private var shouldRunIPCServer: Bool { !isIsolatedBackground || IPCPaths.hasCustomSocket }
     private var pendingBackgroundLaunch = ProcessInfo.processInfo.environment["UDIFF_BACKGROUND"] == "1"
 
     init(initialRequest: IPCRequest? = nil) {
@@ -20,7 +21,7 @@ final class UDiffAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate 
     /// Starts the IPC server and any initial diff load *before* `NSApplication.run()`
     /// so CLI requests connect immediately and `DiffLoader.load` overlaps with AppKit/SwiftUI startup.
     func startEarlyServices() {
-        if !isIsolatedBackground {
+        if shouldRunIPCServer {
             startIPCServer()
         }
         if let req = initialRequest {
@@ -40,7 +41,7 @@ final class UDiffAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate 
         if ProcessInfo.processInfo.environment["UDIFF_SCROLL_PROFILE"] == "1" {
             ScrollProfiler.shared.start()
         }
-        if ipcServer == nil && !isIsolatedBackground {
+        if ipcServer == nil && shouldRunIPCServer {
             startIPCServer()
         }
         setupMenuBar()
@@ -119,14 +120,18 @@ final class UDiffAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate 
     }
 
     private func bringToFront() {
-        if ipcServer == nil && !isIsolatedBackground {
+        if ipcServer == nil && shouldRunIPCServer {
             startIPCServer()
         }
         if window == nil {
             createAndShowMainWindow()
         }
-        window?.makeKeyAndOrderFront(nil)
-        NSApp.activate(ignoringOtherApps: true)
+        if pendingBackgroundLaunch || isIsolatedBackground {
+            window?.orderBack(nil)
+        } else {
+            window?.makeKeyAndOrderFront(nil)
+            NSApp.activate(ignoringOtherApps: true)
+        }
     }
 
     private func startIPCServer() {
@@ -150,8 +155,15 @@ final class UDiffAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate 
         do {
             try server.start()
             self.ipcServer = server
+        } catch IPCError.alreadyRunning {
+            // Another GUI instance already owns the IPC socket. If this instance was launched
+            // with no initial diff (e.g. a concurrent cold-start launch), exit cleanly instead
+            // of opening a duplicate empty window.
+            if initialRequest == nil && !hasFinishedLaunching {
+                exit(0)
+            }
+            fputs("μdiff: warning: IPC server already owned by another instance.\n", stderr)
         } catch {
-            // Non-fatal if another instance already owns the socket
             fputs("μdiff: warning: IPC server failed to start: \(error.localizedDescription)\n", stderr)
         }
     }

@@ -2300,4 +2300,67 @@ final class UDiffCoreTests: XCTestCase {
         )
         XCTAssertEqual(expandedDeleted.count, 3)
     }
+
+    func testLoadLocalGitSourceDescriptionDistinguishesWorkingTreeFromHEAD() throws {
+        let fm = FileManager.default
+        let tmpDir = fm.temporaryDirectory.appendingPathComponent("udiff-wt-source-\(UUID().uuidString)", isDirectory: true)
+        try fm.createDirectory(at: tmpDir, withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: tmpDir) }
+
+        let repoPath = tmpDir.path
+        let standardizedRoot = URL(fileURLWithPath: repoPath).standardizedFileURL.path
+        _ = try DiffLoader.runGit(["init"], cwd: repoPath)
+        _ = try DiffLoader.runGit(["config", "user.email", "test@example.com"], cwd: repoPath)
+        _ = try DiffLoader.runGit(["config", "user.name", "Test User"], cwd: repoPath)
+
+        // Simulate a colocated jj+git repo
+        try fm.createDirectory(at: tmpDir.appendingPathComponent(".jj", isDirectory: true), withIntermediateDirectories: true)
+        try "hello\n".write(to: tmpDir.appendingPathComponent("file.txt"), atomically: true, encoding: .utf8)
+        _ = try DiffLoader.runGit(["add", "file.txt"], cwd: repoPath)
+        _ = try DiffLoader.runGit(["commit", "-m", "Initial"], cwd: repoPath)
+
+        // Clean working tree falls back to HEAD
+        let cleanDoc = try DiffLoader.loadLocalGit(repoPath: repoPath, revSpec: nil, customTitle: "Custom")
+        XCTAssertEqual(cleanDoc.sourceDescription, "\(standardizedRoot) (HEAD)")
+        XCTAssertEqual(cleanDoc.title, "Custom")
+
+        // Dirty unstaged working tree reports (working tree), not (HEAD)
+        try "hello\nworld\n".write(to: tmpDir.appendingPathComponent("file.txt"), atomically: true, encoding: .utf8)
+        let dirtyDoc = try DiffLoader.loadLocalGit(repoPath: repoPath, revSpec: nil, customTitle: "Review: Dirty")
+        XCTAssertEqual(dirtyDoc.sourceDescription, "\(standardizedRoot) (working tree)")
+        XCTAssertEqual(dirtyDoc.files.count, 1)
+        XCTAssertEqual(dirtyDoc.files[0].addedCount, 1)
+
+        // Explicit HEAD still reports (HEAD) even while working tree is dirty
+        let explicitHeadDoc = try DiffLoader.loadLocalGit(repoPath: repoPath, revSpec: "HEAD", customTitle: nil)
+        XCTAssertEqual(explicitHeadDoc.sourceDescription, "\(standardizedRoot) (HEAD)")
+    }
+
+    func testIPCServerRejectsDuplicateStartWithoutUnlinkingActiveSocket() throws {
+        let sockPath = NSTemporaryDirectory() + "udiff-lock-test-\(UUID().uuidString.prefix(8)).sock"
+        defer {
+            unlink(sockPath)
+            unlink(sockPath + ".lock")
+        }
+
+        let server1 = IPCServer(socketPath: sockPath) { _, reply in
+            reply(IPCResponse(ok: true))
+        }
+        try server1.start()
+        defer { server1.stop() }
+
+        let server2 = IPCServer(socketPath: sockPath) { _, reply in
+            reply(IPCResponse(ok: false, error: "wrong server"))
+        }
+        XCTAssertThrowsError(try server2.start()) { error in
+            guard case IPCError.alreadyRunning = error else {
+                return XCTFail("Expected IPCError.alreadyRunning, got \(error)")
+            }
+        }
+
+        // Original server's socket must still be intact and responsive
+        let req = IPCRequest(source: .rawDiff(text: "", title: "Ping"), waitForReview: false)
+        let resp = try IPCClient.send(req, socketPath: sockPath)
+        XCTAssertTrue(resp.ok)
+    }
 }

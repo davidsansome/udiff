@@ -201,6 +201,7 @@ public enum DiffLoader {
         let newRef: String? // nil means working tree
         let displaySpec: String
         let subtitle: String?
+        let sourceRefDescription: String
         var resolvedSingleCommitSHA: String? = nil
         var resolvedCommitInfo: CommitInfo? = nil
         var preloadedBranchContext: BranchCommitContext? = nil
@@ -235,6 +236,7 @@ public enum DiffLoader {
                 let shortSHA = String(parsed.sha.prefix(8))
                 displaySpec = "\(shortSHA) \(parsed.subject)".trimmingCharacters(in: .whitespaces)
                 subtitle = "\(repoName) · \(rev)"
+                sourceRefDescription = rev
                 preloadedBranchContext = BranchCommitContext(
                     repoLocation: .local(repoRoot: repoRoot),
                     branchName: rev,
@@ -252,6 +254,7 @@ public enum DiffLoader {
                 let shortSHA = String(parsed.sha.prefix(8))
                 displaySpec = "\(shortSHA) \(parsed.subject)".trimmingCharacters(in: .whitespaces)
                 subtitle = "\(repoName) · \(shortSHA)"
+                sourceRefDescription = rev
             }
         } else {
             let wtDiff = try runGit(baseDiffFlags + ["--end-of-options", "HEAD"], cwd: repoRoot)
@@ -262,6 +265,7 @@ public enum DiffLoader {
                 newRef = nil
                 displaySpec = "Working Tree"
                 subtitle = "\(repoName) · uncommitted changes"
+                sourceRefDescription = "working tree"
                 workingTreeUntrackedPaths = untrackedPaths
             } else {
                 let parsed = try runGitShow(rev: "HEAD", cwd: repoRoot)
@@ -273,6 +277,7 @@ public enum DiffLoader {
                 let shortSHA = String(parsed.sha.prefix(8))
                 displaySpec = "\(shortSHA) \(parsed.subject)".trimmingCharacters(in: .whitespaces)
                 subtitle = "\(repoName) · HEAD (\(shortSHA))"
+                sourceRefDescription = "HEAD"
             }
         }
 
@@ -356,7 +361,7 @@ public enum DiffLoader {
         return DiffDocument(
             title: customTitle ?? displaySpec,
             subtitle: subtitle,
-            sourceDescription: "\(repoRoot) (\(effectiveRev ?? "HEAD"))",
+            sourceDescription: "\(repoRoot) (\(sourceRefDescription))",
             files: files,
             branchContext: branchContext,
             commitInfo: resolvedCommitInfo

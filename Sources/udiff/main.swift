@@ -113,62 +113,121 @@ func dispatchToRunningOrNewApp(_ request: IPCRequest) throws -> IPCResponse {
     do {
         return try IPCClient.send(request)
     } catch IPCError.connectFailed {
-        // App is not running yet — launch it and wait with tight polling for the IPC socket
-        try launchGUIAppInBackground()
-        let deadline = Date().addingTimeInterval(4.0)
-        var attempts = 0
-        while Date() < deadline {
-            do {
-                return try IPCClient.send(request)
-            } catch IPCError.connectFailed {
-                attempts += 1
-                // Tight 5ms polling for the first 500ms, then 20ms backoff
-                usleep(attempts < 100 ? 5_000 : 20_000)
-            }
-        }
-        return try IPCClient.send(request)
+        // App is not running yet — launch it and wait for the IPC socket
     }
+
+    let launch = try launchGUIAppInBackground()
+    let start = Date()
+    let deadline = start.addingTimeInterval(12.0)
+    var triedDirectFallback = !launch.usedOpen
+    var attempts = 0
+
+    while Date() < deadline {
+        do {
+            return try IPCClient.send(request)
+        } catch IPCError.connectFailed {
+            attempts += 1
+            if !triedDirectFallback && Date().timeIntervalSince(start) >= 3.0 {
+                triedDirectFallback = true
+                try? launchGUIAppDirectly(binaryPath: launch.fallbackBinaryPath)
+            }
+            // Tight 10ms polling for the first 500ms, then 50ms backoff
+            usleep(attempts < 50 ? 10_000 : 50_000)
+        }
+    }
+    return try IPCClient.send(request)
 }
 
-func launchGUIAppInBackground() throws {
-    // 1. If we are inside a .app bundle, launch it via `open -a`
+private func resolveGUIAppTargets() -> (appBundlePath: String?, binaryPath: String) {
     let execPath = Bundle.main.executablePath ?? ProcessInfo.processInfo.arguments[0]
     let resolvedExec = URL(fileURLWithPath: execPath).resolvingSymlinksInPath().path
+    let fm = FileManager.default
 
+    // 1. If we are inside a .app bundle that still exists on disk, prefer that bundle
     if let appRange = resolvedExec.range(of: ".app/Contents/MacOS/") {
         let appBundlePath = String(resolvedExec[..<appRange.lowerBound]) + ".app"
-        let process = Process()
-        process.executableURL = URL(fileURLWithPath: "/usr/bin/open")
-        process.arguments = ["-a", appBundlePath, "--args", "--app"]
-        process.standardInput = FileHandle.nullDevice
-        process.standardOutput = FileHandle.nullDevice
-        process.standardError = FileHandle.nullDevice
-        try process.run()
-        return
+        if fm.fileExists(atPath: appBundlePath) {
+            return (appBundlePath, resolvedExec)
+        }
+    }
+
+    // When running a non-bundled binary with an isolated test socket, launch that exact binary
+    // instead of spawning an installed /Applications/μdiff.app copy.
+    if IPCPaths.hasCustomSocket {
+        return (nil, resolvedExec)
     }
 
     // 2. Check /Applications/μdiff.app (or legacy /Applications/udiff.app) if installed
     for installedApp in ["/Applications/μdiff.app", "/Applications/udiff.app"] {
-        if FileManager.default.fileExists(atPath: installedApp) {
-            let process = Process()
-            process.executableURL = URL(fileURLWithPath: "/usr/bin/open")
-            process.arguments = ["-a", installedApp, "--args", "--app"]
-            process.standardInput = FileHandle.nullDevice
-            process.standardOutput = FileHandle.nullDevice
-            process.standardError = FileHandle.nullDevice
-            try process.run()
-            return
+        let bundledBinary = "\(installedApp)/Contents/MacOS/udiff"
+        if fm.fileExists(atPath: installedApp), fm.isExecutableFile(atPath: bundledBinary) {
+            return (installedApp, bundledBinary)
         }
     }
 
-    // 3. Fallback: spawn this exact binary in `--app` mode detached
+    // 3. Fallback: this exact binary
+    return (nil, resolvedExec)
+}
+
+private func launchAppBundleViaOpen(_ appBundlePath: String) -> Bool {
     let process = Process()
-    process.executableURL = URL(fileURLWithPath: resolvedExec)
+    process.executableURL = URL(fileURLWithPath: "/usr/bin/open")
+    var args: [String] = []
+    let env = ProcessInfo.processInfo.environment
+    if env["UDIFF_BACKGROUND"] == "1" {
+        args.append("-g")
+        args.append(contentsOf: ["--env", "UDIFF_BACKGROUND=1"])
+    }
+    if let customSocket = IPCPaths.customSocketPath {
+        args.append(contentsOf: ["--env", "UDIFF_IPC_SOCKET=\(customSocket)"])
+    }
+    args.append(contentsOf: ["-a", appBundlePath, "--args", "--app"])
+    process.arguments = args
+    process.standardInput = FileHandle.nullDevice
+    process.standardOutput = FileHandle.nullDevice
+    process.standardError = FileHandle.nullDevice
+
+    let exitSem = DispatchSemaphore(value: 0)
+    process.terminationHandler = { _ in
+        exitSem.signal()
+    }
+
+    do {
+        try process.run()
+    } catch {
+        return false
+    }
+
+    if exitSem.wait(timeout: .now() + 3.0) == .timedOut {
+        if process.isRunning {
+            process.terminate()
+        }
+        return false
+    }
+    return process.terminationStatus == 0
+}
+
+private func launchGUIAppDirectly(binaryPath: String) throws {
+    let process = Process()
+    process.executableURL = URL(fileURLWithPath: binaryPath)
     process.arguments = ["--app"]
     process.standardInput = FileHandle.nullDevice
     process.standardOutput = FileHandle.nullDevice
     process.standardError = FileHandle.nullDevice
     try process.run()
+}
+
+private func launchGUIAppInBackground() throws -> (usedOpen: Bool, fallbackBinaryPath: String) {
+    let targets = resolveGUIAppTargets()
+    if let appBundlePath = targets.appBundlePath {
+        if launchAppBundleViaOpen(appBundlePath) {
+            return (usedOpen: true, fallbackBinaryPath: targets.binaryPath)
+        }
+        // `open -a` failed or timed out (e.g. LaunchServices error or restricted session) —
+        // immediately fall back to launching the bundled executable directly in `--app` mode.
+    }
+    try launchGUIAppDirectly(binaryPath: targets.binaryPath)
+    return (usedOpen: false, fallbackBinaryPath: targets.binaryPath)
 }
 
 func resolveSourceSpec(from opts: CLIOptions) throws -> DiffSourceSpec {
@@ -286,7 +345,11 @@ let options = CLIOptions.parse(CommandLine.arguments)
 
 // Detect Finder / LaunchServices launch explicitly via LSEnvironment (not isatty,
 // since agents like Antigravity and Claude Code run CLI commands without a TTY).
+// Guard against inherited UDIFF_LS_LAUNCH hijacking any explicit CLI invocation (e.g. `udiff --wait`).
+let hasCLIArguments = CommandLine.arguments.dropFirst().contains { !$0.hasPrefix("-psn_") }
 let launchedByFinder = ProcessInfo.processInfo.environment["UDIFF_LS_LAUNCH"] == "1"
+    && options.mode == .cli
+    && !hasCLIArguments
 
 if options.mode == .help {
     printUsage()
@@ -367,7 +430,7 @@ if options.mode == .app || launchedByFinder {
     }
     // If another udiff GUI is already running, forward the request and exit cleanly
     let isIsolatedBackgroundLaunch = ProcessInfo.processInfo.environment["UDIFF_BACKGROUND"] == "1"
-    if !isIsolatedBackgroundLaunch {
+    if !isIsolatedBackgroundLaunch || IPCPaths.hasCustomSocket {
         if let initial {
             do {
                 let response = try IPCClient.send(initial)

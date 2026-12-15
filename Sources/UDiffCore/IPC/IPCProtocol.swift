@@ -36,7 +36,22 @@ public struct IPCResponse: Codable, Sendable {
 }
 
 public enum IPCPaths {
+    public static var customSocketPath: String? {
+        guard let custom = ProcessInfo.processInfo.environment["UDIFF_IPC_SOCKET"]?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !custom.isEmpty else {
+            return nil
+        }
+        return custom
+    }
+
+    public static var hasCustomSocket: Bool {
+        customSocketPath != nil
+    }
+
     public static var socketPath: String {
+        if let custom = customSocketPath {
+            return custom
+        }
         let appSupport = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first!
             .appendingPathComponent("udiff", isDirectory: true)
         try? FileManager.default.createDirectory(at: appSupport, withIntermediateDirectories: true)
@@ -174,6 +189,7 @@ public final class IPCServer: @unchecked Sendable {
     private let handler: RequestHandler
     private let stateLock = NSLock()
     private var listenFD: Int32 = -1
+    private var lockFD: Int32 = -1
     private var isRunning = false
     private let queue = DispatchQueue(label: "udiff.ipc.server", qos: .userInitiated)
 
@@ -185,6 +201,28 @@ public final class IPCServer: @unchecked Sendable {
     public func start() throws {
         // Ignore SIGPIPE process-wide so disconnected clients never terminate the GUI app
         signal(SIGPIPE, SIG_IGN)
+
+        // Serialize socket ownership across concurrent launches with a non-blocking flock
+        // so two simultaneous GUI startups can never unlink each other's listening socket.
+        let lockPath = socketPath + ".lock"
+        var acquiredLockFD = open(lockPath, O_CREAT | O_RDWR | O_CLOEXEC, 0o600)
+        if acquiredLockFD >= 0 {
+            if flock(acquiredLockFD, LOCK_EX | LOCK_NB) != 0 {
+                let err = errno
+                close(acquiredLockFD)
+                acquiredLockFD = -1
+                if err == EWOULDBLOCK || err == EAGAIN {
+                    throw IPCError.alreadyRunning
+                }
+            }
+        }
+        var keepLock = false
+        defer {
+            if !keepLock && acquiredLockFD >= 0 {
+                _ = flock(acquiredLockFD, LOCK_UN)
+                close(acquiredLockFD)
+            }
+        }
 
         // Never unlink an actively listening udiff instance's socket
         if IPCClient.isServerRunning(socketPath: socketPath) {
@@ -232,8 +270,10 @@ public final class IPCServer: @unchecked Sendable {
 
         stateLock.lock()
         self.listenFD = fd
+        self.lockFD = acquiredLockFD
         self.isRunning = true
         stateLock.unlock()
+        keepLock = true
 
         queue.async { [weak self] in
             self?.acceptLoop()
@@ -245,13 +285,19 @@ public final class IPCServer: @unchecked Sendable {
         isRunning = false
         let fd = listenFD
         listenFD = -1
+        let heldLockFD = lockFD
+        lockFD = -1
         stateLock.unlock()
 
         if fd >= 0 {
             _ = shutdown(fd, SHUT_RDWR)
             close(fd)
+            unlink(socketPath)
         }
-        unlink(socketPath)
+        if heldLockFD >= 0 {
+            _ = flock(heldLockFD, LOCK_UN)
+            close(heldLockFD)
+        }
     }
 
     private func currentListenState() -> (running: Bool, fd: Int32) {
