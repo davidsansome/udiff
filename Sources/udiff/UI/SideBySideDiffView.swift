@@ -140,10 +140,15 @@ struct FileDiffSectionView: View {
                 .padding(.vertical, 24)
                 .background(Color(nsColor: .textBackgroundColor))
             } else if file.rows.isEmpty {
+                let message: String = switch file.status {
+                case .added: "New empty file (0 lines)."
+                case .deleted: "Empty file deleted."
+                default: "No line edits (file renamed or mode changed)."
+                }
                 HStack(spacing: 8) {
                     Image(systemName: "doc.text")
                         .foregroundStyle(.secondary)
-                    Text("No line edits (file renamed or mode changed).")
+                    Text(message)
                         .font(.system(size: 12))
                         .foregroundStyle(.secondary)
                 }
@@ -166,6 +171,7 @@ struct FileDiffSectionView: View {
                         case .divider(let divider):
                             CollapsedDividerView(
                                 divider: divider,
+                                isDeletedFile: file.status == .deleted,
                                 onExpandDown10: { session.expand10(file: file, gapIndex: divider.gapIndex, direction: .down) },
                                 onExpandDownBlock: { session.expandBlock(file: file, divider: divider, direction: .down) },
                                 onExpandAll: { session.expandAll(file: file, gapIndex: divider.gapIndex) },
@@ -216,7 +222,7 @@ struct FileDiffSectionView: View {
                     .foregroundStyle(.red)
             }
 
-            if file.hasFullSource {
+            if file.hasFullSource || (file.status == .deleted && !file.rows.isEmpty) {
                 Divider().frame(height: 13)
                 Button("Expand All") {
                     session.expandAllInFile(file, contextLines: contextLines)
@@ -421,6 +427,7 @@ private struct GutterCommentButton: View {
 
 private struct CollapsedDividerView: View {
     let divider: CollapsedDivider
+    var isDeletedFile: Bool = false
     let onExpandDown10: () -> Void
     let onExpandDownBlock: () -> Void
     let onExpandAll: () -> Void
@@ -464,14 +471,15 @@ private struct CollapsedDividerView: View {
 
                 // Center: hidden line count + +all button
                 HStack(spacing: 8) {
-                    Text("\(divider.hiddenLineCount) hidden line\(divider.hiddenLineCount == 1 ? "" : "s")")
+                    let countLabel = "\(divider.hiddenLineCount) hidden line\(divider.hiddenLineCount == 1 ? "" : "s")"
+                    Text(isDeletedFile ? "File deleted · \(countLabel)" : countLabel)
                         .font(.system(size: 10.5, weight: .medium))
                         .foregroundStyle(.secondary)
 
                     DividerActionButton(
                         icon: "arrow.up.and.down",
                         label: "+all",
-                        help: "Expand entire unchanged section",
+                        help: isDeletedFile ? "Show full deleted file" : "Expand entire unchanged section",
                         action: onExpandAll
                     )
                 }

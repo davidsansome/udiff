@@ -366,22 +366,25 @@ if options.mode == .app || launchedByFinder {
         initial = nil
     }
     // If another udiff GUI is already running, forward the request and exit cleanly
-    if let initial {
-        do {
-            let response = try IPCClient.send(initial)
-            if !response.ok {
-                fputs("μdiff error: \(response.error ?? "unknown error")\n", stderr)
+    let isIsolatedBackgroundLaunch = ProcessInfo.processInfo.environment["UDIFF_BACKGROUND"] == "1"
+    if !isIsolatedBackgroundLaunch {
+        if let initial {
+            do {
+                let response = try IPCClient.send(initial)
+                if !response.ok {
+                    fputs("μdiff error: \(response.error ?? "unknown error")\n", stderr)
+                    exit(1)
+                }
+                exit(0)
+            } catch IPCError.connectFailed {
+                // No running GUI instance — proceed to launch this one
+            } catch {
+                fputs("μdiff error: \(error.localizedDescription)\n", stderr)
                 exit(1)
             }
+        } else if IPCClient.isServerRunning() {
             exit(0)
-        } catch IPCError.connectFailed {
-            // No running GUI instance — proceed to launch this one
-        } catch {
-            fputs("μdiff error: \(error.localizedDescription)\n", stderr)
-            exit(1)
         }
-    } else if IPCClient.isServerRunning() {
-        exit(0)
     }
     MainActor.assumeIsolated {
         UDiffGUIHost.run(initialRequest: initial)

@@ -204,6 +204,7 @@ public enum DiffLoader {
         var resolvedSingleCommitSHA: String? = nil
         var resolvedCommitInfo: CommitInfo? = nil
         var preloadedBranchContext: BranchCommitContext? = nil
+        var workingTreeUntrackedPaths: [String] = []
 
         let baseDiffFlags = [
             "diff", "--no-color", "--no-ext-diff", "--no-textconv",
@@ -254,12 +255,14 @@ public enum DiffLoader {
             }
         } else {
             let wtDiff = try runGit(baseDiffFlags + ["--end-of-options", "HEAD"], cwd: repoRoot)
-            if !wtDiff.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            let untrackedPaths = listUntrackedFiles(cwd: repoRoot)
+            if !wtDiff.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || !untrackedPaths.isEmpty {
                 diffText = wtDiff
                 oldRef = "HEAD"
                 newRef = nil
                 displaySpec = "Working Tree"
                 subtitle = "\(repoName) · uncommitted changes"
+                workingTreeUntrackedPaths = untrackedPaths
             } else {
                 let parsed = try runGitShow(rev: "HEAD", cwd: repoRoot)
                 diffText = parsed.patchBody
@@ -274,7 +277,20 @@ public enum DiffLoader {
         }
 
         mark("git diff + rev-parse")
-        let patches = UnifiedDiffParser.parse(diffText)
+        var patches = UnifiedDiffParser.parse(diffText)
+        var untrackedLinesByPath: [String: [String]] = [:]
+        if !workingTreeUntrackedPaths.isEmpty {
+            let existingNewPaths = Set(patches.map(\.newPath))
+            for relPath in workingTreeUntrackedPaths where !existingNewPaths.contains(relPath) {
+                let (patch, lines) = buildUntrackedFilePatch(relPath: relPath, repoRoot: repoRoot)
+                if let patch {
+                    patches.append(patch)
+                    if let lines {
+                        untrackedLinesByPath[relPath] = lines
+                    }
+                }
+            }
+        }
         mark("UnifiedDiffParser.parse")
 
         // Batch-fetch all git blobs in a single `git cat-file --batch` subprocess
@@ -324,7 +340,8 @@ public enum DiffLoader {
             oldRef: oldRef,
             newRef: newRef,
             blobCache: blobCache,
-            workingTreeRoot: newRef == nil ? repoRoot : nil
+            workingTreeRoot: newRef == nil ? repoRoot : nil,
+            preloadedNewLines: untrackedLinesByPath
         )
         mark("SideBySideBuilder")
 
@@ -909,13 +926,95 @@ public enum DiffLoader {
         return String(decoding: data, as: UTF8.self)
     }
 
+    /// Lists untracked, non-ignored working-tree file paths relative to `cwd`.
+    private static func listUntrackedFiles(cwd: String) -> [String] {
+        guard let output = try? runGit(["ls-files", "--others", "--exclude-standard", "-z"], cwd: cwd) else {
+            return []
+        }
+        return output
+            .split(separator: "\0", omittingEmptySubsequences: true)
+            .map(String.init)
+    }
+
+    private static let maxUntrackedTextFileBytes: UInt64 = 5 * 1024 * 1024
+
+    /// Synthesizes a `ParsedFilePatch` (and decoded text lines, if non-binary) for an untracked working-tree file.
+    private static func buildUntrackedFilePatch(
+        relPath: String,
+        repoRoot: String
+    ) -> (patch: ParsedFilePatch?, lines: [String]?) {
+        let fullURL = URL(fileURLWithPath: repoRoot).appendingPathComponent(relPath)
+        // Use attributesOfItem (lstat semantics) so we never dereference symlinks outside the repo.
+        guard let attrs = try? FileManager.default.attributesOfItem(atPath: fullURL.path),
+              let fileType = attrs[.type] as? FileAttributeType else {
+            return (nil, nil)
+        }
+
+        if fileType == .typeSymbolicLink {
+            guard let target = try? FileManager.default.destinationOfSymbolicLink(atPath: fullURL.path) else {
+                return (nil, nil)
+            }
+            let lines = [target]
+            let hunk = ParsedHunk(
+                oldStart: 0,
+                oldCount: 0,
+                newStart: 1,
+                newCount: 1,
+                headerContext: "",
+                lines: [ParsedPatchLine(kind: .added, text: target)]
+            )
+            let patch = ParsedFilePatch(oldPath: relPath, newPath: relPath, status: .added, hunks: [hunk])
+            return (patch, lines)
+        }
+
+        guard fileType == .typeRegular else {
+            return (nil, nil)
+        }
+
+        if let size = attrs[.size] as? UInt64, size > maxUntrackedTextFileBytes {
+            let patch = ParsedFilePatch(oldPath: relPath, newPath: relPath, status: .binary, hunks: [])
+            return (patch, nil)
+        }
+
+        guard let data = try? Data(contentsOf: fullURL) else {
+            return (nil, nil)
+        }
+
+        // Match git's `buffer_is_binary` heuristic: NUL byte within the first 8000 bytes.
+        if data.prefix(8000).contains(0) {
+            let patch = ParsedFilePatch(oldPath: relPath, newPath: relPath, status: .binary, hunks: [])
+            return (patch, nil)
+        }
+
+        let text = String(decoding: data, as: UTF8.self)
+        let lines = splitLines(text)
+        let hunks: [ParsedHunk]
+        if lines.isEmpty {
+            hunks = []
+        } else {
+            hunks = [
+                ParsedHunk(
+                    oldStart: 0,
+                    oldCount: 0,
+                    newStart: 1,
+                    newCount: lines.count,
+                    headerContext: "",
+                    lines: lines.map { ParsedPatchLine(kind: .added, text: $0) }
+                )
+            ]
+        }
+        let patch = ParsedFilePatch(oldPath: relPath, newPath: relPath, status: .added, hunks: hunks)
+        return (patch, lines)
+    }
+
     /// Builds `FileDiff` objects from parsed patches, parallelizing across cores when there are multiple files.
     private static func buildFileDiffs(
         patches: [ParsedFilePatch],
         oldRef: String?,
         newRef: String?,
         blobCache: [String: [String]],
-        workingTreeRoot: String?
+        workingTreeRoot: String?,
+        preloadedNewLines: [String: [String]] = [:]
     ) -> [FileDiff] {
         guard !patches.isEmpty else { return [] }
 
@@ -932,6 +1031,8 @@ public enum DiffLoader {
             let newLines: [String]?
             if patch.status == .deleted || patch.status == .binary {
                 newLines = nil
+            } else if let preloaded = preloadedNewLines[patch.newPath] {
+                newLines = preloaded
             } else if let newRef, newRef != emptyTreeSHA {
                 newLines = blobCache["\(newRef):\(patch.newPath)"]
             } else if let workingTreeRoot {

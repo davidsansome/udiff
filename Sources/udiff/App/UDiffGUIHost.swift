@@ -9,6 +9,8 @@ final class UDiffAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate 
     private var ipcServer: IPCServer?
     private let initialRequest: IPCRequest?
     private var hasFinishedLaunching = false
+    private let isIsolatedBackground = ProcessInfo.processInfo.environment["UDIFF_BACKGROUND"] == "1"
+    private var pendingBackgroundLaunch = ProcessInfo.processInfo.environment["UDIFF_BACKGROUND"] == "1"
 
     init(initialRequest: IPCRequest? = nil) {
         self.initialRequest = initialRequest
@@ -18,7 +20,9 @@ final class UDiffAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate 
     /// Starts the IPC server and any initial diff load *before* `NSApplication.run()`
     /// so CLI requests connect immediately and `DiffLoader.load` overlaps with AppKit/SwiftUI startup.
     func startEarlyServices() {
-        startIPCServer()
+        if !isIsolatedBackground {
+            startIPCServer()
+        }
         if let req = initialRequest {
             state.open(
                 source: req.source,
@@ -30,15 +34,13 @@ final class UDiffAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate 
         }
     }
 
-    private var pendingBackgroundLaunch = ProcessInfo.processInfo.environment["UDIFF_BACKGROUND"] == "1"
-
     func applicationDidFinishLaunching(_ notification: Notification) {
         hasFinishedLaunching = true
         NSApp.setActivationPolicy(.regular)
         if ProcessInfo.processInfo.environment["UDIFF_SCROLL_PROFILE"] == "1" {
             ScrollProfiler.shared.start()
         }
-        if ipcServer == nil {
+        if ipcServer == nil && !isIsolatedBackground {
             startIPCServer()
         }
         setupMenuBar()
@@ -117,7 +119,7 @@ final class UDiffAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate 
     }
 
     private func bringToFront() {
-        if ipcServer == nil {
+        if ipcServer == nil && !isIsolatedBackground {
             startIPCServer()
         }
         if window == nil {

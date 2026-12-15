@@ -262,10 +262,11 @@ struct MainWindowView: View {
             HStack(spacing: 8) {
                 StatusBadge(status: file.status)
                 VStack(alignment: .leading, spacing: 1) {
-                    Text(URL(fileURLWithPath: file.newPath).lastPathComponent)
+                    let displayPath = file.commentFilePath
+                    Text((displayPath as NSString).lastPathComponent)
                         .font(.system(size: 12, weight: .medium))
                         .lineLimit(1)
-                    let dir = URL(fileURLWithPath: file.newPath).deletingLastPathComponent().path
+                    let dir = (displayPath as NSString).deletingLastPathComponent
                     if !dir.isEmpty && dir != "." && dir != "/" {
                         Text(dir)
                             .font(.system(size: 10.5))

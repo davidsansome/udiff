@@ -2182,6 +2182,7 @@ struct NativeDiffTableView: NSViewRepresentable {
                 let id = NSUserInterfaceItemIdentifier("DividerCell")
                 let view = CollapsedDividerRowView(
                     divider: divider,
+                    isDeletedFile: file.status == .deleted,
                     onExpandDown10: { [weak self] in self?.session.expand10(file: file, gapIndex: divider.gapIndex, direction: .down) },
                     onExpandDownBlock: { [weak self] in self?.session.expandBlock(file: file, divider: divider, direction: .down) },
                     onExpandAll: { [weak self] in self?.session.expandAll(file: file, gapIndex: divider.gapIndex) },
@@ -2199,8 +2200,17 @@ struct NativeDiffTableView: NSViewRepresentable {
             case .binaryPlaceholder(let file):
                 return makePlaceholderCell(tableView: tableView, text: "Binary file (\(file.displayPath)) — cannot be shown as a text diff.")
 
-            case .emptyPlaceholder:
-                return makePlaceholderCell(tableView: tableView, text: "No line edits (file renamed or mode changed).")
+            case .emptyPlaceholder(let file):
+                let message: String
+                switch file.status {
+                case .added:
+                    message = "New empty file (0 lines)."
+                case .deleted:
+                    message = "Empty file deleted."
+                default:
+                    message = "No line edits (file renamed or mode changed)."
+                }
+                return makePlaceholderCell(tableView: tableView, text: message)
 
             case .commentCard(_, let comment):
                 let host = NSHostingView(rootView: InlineCommentCardView(
@@ -3173,7 +3183,7 @@ private struct FileHeaderRowView: View {
                     .foregroundStyle(.red)
             }
 
-            if file.hasFullSource {
+            if file.hasFullSource || (file.status == .deleted && !file.rows.isEmpty) {
                 Divider().frame(height: 13)
                 Button("Expand All", action: onExpandAll)
                     .buttonStyle(.borderless)
@@ -3213,6 +3223,7 @@ private struct FileHeaderRowView: View {
 
 private struct CollapsedDividerRowView: View {
     let divider: CollapsedDivider
+    var isDeletedFile: Bool = false
     let onExpandDown10: () -> Void
     let onExpandDownBlock: () -> Void
     let onExpandAll: () -> Void
@@ -3244,11 +3255,17 @@ private struct CollapsedDividerRowView: View {
                 Spacer()
 
                 HStack(spacing: 8) {
-                    Text("\(divider.hiddenLineCount) hidden line\(divider.hiddenLineCount == 1 ? "" : "s")")
+                    let countLabel = "\(divider.hiddenLineCount) hidden line\(divider.hiddenLineCount == 1 ? "" : "s")"
+                    Text(isDeletedFile ? "File deleted · \(countLabel)" : countLabel)
                         .font(.system(size: 10.5, weight: .medium))
                         .foregroundStyle(.secondary)
 
-                    TableDividerButton(icon: "arrow.up.and.down", label: "+all", help: "Expand entire unchanged section", action: onExpandAll)
+                    TableDividerButton(
+                        icon: "arrow.up.and.down",
+                        label: "+all",
+                        help: isDeletedFile ? "Show full deleted file" : "Expand entire unchanged section",
+                        action: onExpandAll
+                    )
                 }
 
                 Spacer()

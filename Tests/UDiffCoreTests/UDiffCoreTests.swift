@@ -2059,4 +2059,184 @@ final class UDiffCoreTests: XCTestCase {
         XCTAssertEqual(spans[2].kind, .inlineCode)
         XCTAssertEqual(ns.substring(with: NSRange(location: spans[2].contentRange.location, length: spans[2].contentRange.length)), "done")
     }
+
+    // MARK: - Added & Deleted Files
+
+    func testDeletedFileElidedByDefaultAndExpandedWithExpandAll() {
+        let patchText = """
+        diff --git a/Sources/OldFile.swift b/Sources/OldFile.swift
+        deleted file mode 100644
+        index 1111111..0000000
+        --- a/Sources/OldFile.swift
+        +++ /dev/null
+        @@ -1,5 +0,0 @@
+        -import Foundation
+        -
+        -func legacy() -> Int {
+        -    return 42
+        -}
+        """
+        let patches = UnifiedDiffParser.parse(patchText)
+        XCTAssertEqual(patches.count, 1)
+        XCTAssertEqual(patches[0].status, .deleted)
+
+        let oldLines = ["import Foundation", "", "func legacy() -> Int {", "    return 42", "}"]
+        let file = SideBySideBuilder.buildFileDiff(from: patches[0], oldLines: oldLines, newLines: nil)
+        XCTAssertEqual(file.status, .deleted)
+        XCTAssertEqual(file.deletedCount, 5)
+        XCTAssertEqual(file.addedCount, 0)
+        XCTAssertEqual(file.rows.count, 5)
+
+        // Default display items: single collapsed divider hiding all rows
+        let collapsed = SideBySideBuilder.buildDisplayItems(for: file, contextLines: 6)
+        XCTAssertEqual(collapsed.count, 1)
+        guard case .divider(let div) = collapsed[0] else {
+            return XCTFail("Expected deleted file to be elided behind a collapsed divider")
+        }
+        XCTAssertEqual(div.gapIndex, 0)
+        XCTAssertEqual(div.hiddenLineCount, 5)
+        XCTAssertEqual(div.rowRange, 0..<5)
+        XCTAssertFalse(div.isUnloaded)
+        XCTAssertFalse(div.canExpandDown)
+        XCTAssertFalse(div.canExpandUp)
+
+        // Clicking +all reveals the whole deleted file
+        let expanded = SideBySideBuilder.buildDisplayItems(
+            for: file,
+            contextLines: 6,
+            expansions: [0: GapExpansion(expandAll: true)]
+        )
+        XCTAssertEqual(expanded.count, 5)
+        for (idx, item) in expanded.enumerated() {
+            guard case .row(let row) = item else {
+                return XCTFail("Expected row at index \(idx)")
+            }
+            XCTAssertEqual(row.kind, .deleted)
+            XCTAssertEqual(row.oldLineNumber, idx + 1)
+            XCTAssertNil(row.newLineNumber)
+        }
+
+        // Also works for standalone patches without oldLines
+        let standaloneFile = SideBySideBuilder.buildFileDiff(from: patches[0], oldLines: nil, newLines: nil)
+        let standaloneCollapsed = SideBySideBuilder.buildDisplayItems(for: standaloneFile, contextLines: 6)
+        XCTAssertEqual(standaloneCollapsed.count, 1)
+        if case .divider(let sDiv) = standaloneCollapsed[0] {
+            XCTAssertFalse(sDiv.isUnloaded)
+            XCTAssertEqual(sDiv.hiddenLineCount, 5)
+        } else {
+            XCTFail("Expected standalone deleted file to be elided behind a divider")
+        }
+        let standaloneExpanded = SideBySideBuilder.buildDisplayItems(
+            for: standaloneFile,
+            contextLines: 6,
+            expansions: [0: GapExpansion(expandAll: true)]
+        )
+        XCTAssertEqual(standaloneExpanded.count, 5)
+    }
+
+    func testAddedFileShowsFullContentsInDisplayItems() {
+        let patchText = """
+        diff --git a/Sources/NewFile.swift b/Sources/NewFile.swift
+        new file mode 100644
+        index 0000000..1111111
+        --- /dev/null
+        +++ b/Sources/NewFile.swift
+        @@ -0,0 +1,3 @@
+        +import Foundation
+        +
+        +let greeting = "hello"
+        """
+        let patches = UnifiedDiffParser.parse(patchText)
+        XCTAssertEqual(patches.count, 1)
+        XCTAssertEqual(patches[0].status, .added)
+
+        let newLines = ["import Foundation", "", "let greeting = \"hello\""]
+        let file = SideBySideBuilder.buildFileDiff(from: patches[0], oldLines: nil, newLines: newLines)
+        XCTAssertEqual(file.status, .added)
+        XCTAssertEqual(file.addedCount, 3)
+        XCTAssertEqual(file.deletedCount, 0)
+
+        let items = SideBySideBuilder.buildDisplayItems(for: file, contextLines: 6)
+        XCTAssertEqual(items.count, 3)
+        for (idx, item) in items.enumerated() {
+            guard case .row(let row) = item else {
+                return XCTFail("Expected all added lines to be visible without dividers")
+            }
+            XCTAssertEqual(row.kind, .added)
+            XCTAssertNil(row.oldLineNumber)
+            XCTAssertEqual(row.newLineNumber, idx + 1)
+            XCTAssertEqual(row.newText, newLines[idx])
+        }
+    }
+
+    func testLoadLocalGitWorkingTreeIncludesUntrackedAddedAndDeletedFiles() throws {
+        let fm = FileManager.default
+        let tmpDir = fm.temporaryDirectory.appendingPathComponent("udiff-added-deleted-\(UUID().uuidString)", isDirectory: true)
+        try fm.createDirectory(at: tmpDir, withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: tmpDir) }
+
+        let repoPath = tmpDir.path
+        _ = try DiffLoader.runGit(["init"], cwd: repoPath)
+        _ = try DiffLoader.runGit(["config", "user.email", "test@example.com"], cwd: repoPath)
+        _ = try DiffLoader.runGit(["config", "user.name", "Test User"], cwd: repoPath)
+
+        // Initial commit with a tracked file and .gitignore
+        try "ignored.log\n".write(to: tmpDir.appendingPathComponent(".gitignore"), atomically: true, encoding: .utf8)
+        try "line 1\nline 2\nline 3\n".write(to: tmpDir.appendingPathComponent("obsolete.swift"), atomically: true, encoding: .utf8)
+        _ = try DiffLoader.runGit(["add", "."], cwd: repoPath)
+        _ = try DiffLoader.runGit(["commit", "-m", "Initial commit"], cwd: repoPath)
+
+        // 1) Only an untracked file (no tracked modifications) -> must load Working Tree, not fall back to HEAD
+        let subdir = tmpDir.appendingPathComponent("Sources", isDirectory: true)
+        try fm.createDirectory(at: subdir, withIntermediateDirectories: true)
+        try "struct BrandNew {\n    let x = 1\n}\n".write(
+            to: subdir.appendingPathComponent("BrandNew.swift"),
+            atomically: true,
+            encoding: .utf8
+        )
+        try "should be ignored\n".write(to: tmpDir.appendingPathComponent("ignored.log"), atomically: true, encoding: .utf8)
+        try Data([0x89, 0x50, 0x4E, 0x47, 0x00, 0x01]).write(to: tmpDir.appendingPathComponent("icon.bin"))
+        try fm.createSymbolicLink(atPath: tmpDir.appendingPathComponent("link.txt").path, withDestinationPath: "/etc/hosts")
+
+        let docOnlyUntracked = try DiffLoader.loadLocalGit(repoPath: repoPath, revSpec: nil, customTitle: nil)
+        XCTAssertEqual(docOnlyUntracked.title, "Working Tree")
+        XCTAssertFalse(docOnlyUntracked.files.contains(where: { $0.newPath == "ignored.log" }))
+
+        let addedFile = try XCTUnwrap(docOnlyUntracked.files.first(where: { $0.newPath == "Sources/BrandNew.swift" }))
+        XCTAssertEqual(addedFile.status, .added)
+        XCTAssertEqual(addedFile.addedCount, 3)
+        XCTAssertEqual(addedFile.deletedCount, 0)
+        XCTAssertEqual(addedFile.newLines, ["struct BrandNew {", "    let x = 1", "}"])
+        XCTAssertEqual(SideBySideBuilder.buildDisplayItems(for: addedFile).count, 3)
+
+        let symlinkFile = try XCTUnwrap(docOnlyUntracked.files.first(where: { $0.newPath == "link.txt" }))
+        XCTAssertEqual(symlinkFile.status, .added)
+        XCTAssertEqual(symlinkFile.newLines, ["/etc/hosts"])
+
+        let binaryFile = try XCTUnwrap(docOnlyUntracked.files.first(where: { $0.newPath == "icon.bin" }))
+        XCTAssertEqual(binaryFile.status, .binary)
+
+        // 2) Now also delete the tracked file -> both added and deleted files should appear
+        try fm.removeItem(at: tmpDir.appendingPathComponent("obsolete.swift"))
+        let docBoth = try DiffLoader.loadLocalGit(repoPath: repoPath, revSpec: nil, customTitle: nil)
+        XCTAssertEqual(docBoth.title, "Working Tree")
+        XCTAssertNotNil(docBoth.files.first(where: { $0.newPath == "Sources/BrandNew.swift" && $0.status == .added }))
+
+        let deletedFile = try XCTUnwrap(docBoth.files.first(where: { $0.oldPath == "obsolete.swift" }))
+        XCTAssertEqual(deletedFile.status, .deleted)
+        XCTAssertEqual(deletedFile.deletedCount, 3)
+        let deletedDisplay = SideBySideBuilder.buildDisplayItems(for: deletedFile)
+        XCTAssertEqual(deletedDisplay.count, 1)
+        if case .divider(let div) = deletedDisplay[0] {
+            XCTAssertEqual(div.hiddenLineCount, 3)
+            XCTAssertFalse(div.isUnloaded)
+        } else {
+            XCTFail("Expected deleted file to be elided by default")
+        }
+        let expandedDeleted = SideBySideBuilder.buildDisplayItems(
+            for: deletedFile,
+            expansions: [0: GapExpansion(expandAll: true)]
+        )
+        XCTAssertEqual(expandedDeleted.count, 3)
+    }
 }

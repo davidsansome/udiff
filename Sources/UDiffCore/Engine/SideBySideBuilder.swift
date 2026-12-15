@@ -345,6 +345,25 @@ public enum SideBySideBuilder {
         let rows = file.rows
         guard !rows.isEmpty else { return [] }
 
+        // Deleted files are elided by default; clicking +all (or Expand All) reveals the full file.
+        if file.status == .deleted {
+            let expansion = expansions[0] ?? GapExpansion()
+            if expansion.expandAll || (expansion.fromTop + expansion.fromBottom >= rows.count) {
+                return rows.map { .row($0) }
+            }
+            return [
+                .divider(CollapsedDivider(
+                    gapIndex: 0,
+                    rowRange: 0..<rows.count,
+                    hiddenLineCount: rows.count,
+                    canExpandDown: false,
+                    canExpandUp: false,
+                    isUnloaded: false,
+                    supportsBlockExpansion: false
+                ))
+            ]
+        }
+
         let safeContext = max(0, contextLines)
 
         // Identify all indices that are changed
