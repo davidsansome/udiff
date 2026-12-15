@@ -1,4 +1,5 @@
 import Foundation
+import Darwin
 
 /// Lightweight stdio JSON-RPC 2.0 MCP server (`udiff --mcp`).
 /// Exposes `open_diff`, `open_patch`, `review_diff`, `get_review`, and `get_latest_review` tools
@@ -28,6 +29,8 @@ public final class MCPServer: @unchecked Sendable {
         let pollInterval: Int
         var toolResult: [String: Any]?
         var waiters: [DispatchSemaphore] = []
+        var completedDate: Date?
+        var resultDelivered: Bool = false
 
         init(taskId: String, statusMessage: String?, now: Date, isoNow: String, ttl: Int, pollInterval: Int) {
             self.taskId = taskId
@@ -65,32 +68,65 @@ public final class MCPServer: @unchecked Sendable {
     private let dispatchRequest: DispatchRequest
     private let reviewStore: ReviewStore
     private let progressIntervalSeconds: TimeInterval
+    private let taskResultGraceSeconds: TimeInterval
     private let onNotification: NotificationSink?
 
     private let writeLock = NSLock()
     private let taskLock = NSLock()
     private var tasks: [String: TaskEntry] = [:]
     private var isRunningStdio = false
+    private var outputFD: Int32 = STDOUT_FILENO
+    private var inFlightRequests = 0
+    private var exitRequested = false
+    private var wakeupWriteFD: Int32 = -1
+    private var graceWakeupWorkItem: DispatchWorkItem?
     private let workQueue = DispatchQueue(label: "udiff.mcp.worker", qos: .userInitiated, attributes: .concurrent)
     private let progressQueue = DispatchQueue(label: "udiff.mcp.progress", qos: .utility)
 
     public init(
         reviewStore: ReviewStore = .shared,
         progressIntervalSeconds: TimeInterval = 30.0,
+        taskResultGraceSeconds: TimeInterval = 5.0,
         onNotification: NotificationSink? = nil,
         dispatchRequest: @escaping DispatchRequest
     ) {
         self.reviewStore = reviewStore
         self.progressIntervalSeconds = max(0.01, progressIntervalSeconds)
+        self.taskResultGraceSeconds = max(0.0, taskResultGraceSeconds)
         self.onNotification = onNotification
         self.dispatchRequest = dispatchRequest
+    }
+
+    /// Requests the stdio loop to exit cleanly as soon as no review sessions,
+    /// in-flight tool calls, or active MCP tasks are running.
+    public func requestGracefulExit() {
+        taskLock.lock()
+        exitRequested = true
+        let graceDelay = triggerExitOrComputeGraceLocked()
+        taskLock.unlock()
+        if let graceDelay {
+            scheduleGraceWakeup(after: graceDelay)
+        }
     }
 
     private func writeStdoutLine(_ line: String) {
         writeLock.lock()
         defer { writeLock.unlock() }
-        try? FileHandle.standardOutput.write(contentsOf: Data((line + "\n").utf8))
-        fflush(stdout)
+        let fd = outputFD
+        let data = Data((line + "\n").utf8)
+        data.withUnsafeBytes { buf in
+            guard let base = buf.baseAddress else { return }
+            var total = 0
+            while total < buf.count {
+                let n = Darwin.write(fd, base.advanced(by: total), buf.count - total)
+                if n < 0 {
+                    if errno == EINTR { continue }
+                    break
+                }
+                if n == 0 { break }
+                total += n
+            }
+        }
     }
 
     private func emitNotification(_ line: String) {
@@ -112,32 +148,215 @@ public final class MCPServer: @unchecked Sendable {
         return formatter.string(from: date)
     }
 
-    public func runStdioLoop() {
+    public func runStdioLoop(inputFD: Int32 = STDIN_FILENO, outputFD: Int32 = STDOUT_FILENO) {
+        var wakeupPipe: [Int32] = [-1, -1]
+        let hasWakeupPipe = (pipe(&wakeupPipe) == 0)
+        if hasWakeupPipe {
+            for fd in wakeupPipe {
+                let flags = fcntl(fd, F_GETFL)
+                if flags >= 0 {
+                    _ = fcntl(fd, F_SETFL, flags | O_NONBLOCK)
+                }
+                let fdFlags = fcntl(fd, F_GETFD)
+                if fdFlags >= 0 {
+                    _ = fcntl(fd, F_SETFD, fdFlags | FD_CLOEXEC)
+                }
+            }
+        }
+
         writeLock.lock()
+        self.outputFD = outputFD
         isRunningStdio = true
         writeLock.unlock()
+
+        taskLock.lock()
+        if hasWakeupPipe {
+            wakeupWriteFD = wakeupPipe[1]
+        }
+        let preStartGraceDelay = triggerExitOrComputeGraceLocked()
+        taskLock.unlock()
+        if let preStartGraceDelay {
+            scheduleGraceWakeup(after: preStartGraceDelay)
+        }
+
         defer {
+            taskLock.lock()
+            wakeupWriteFD = -1
+            graceWakeupWorkItem?.cancel()
+            graceWakeupWorkItem = nil
+            taskLock.unlock()
+
+            if hasWakeupPipe {
+                close(wakeupPipe[0])
+                close(wakeupPipe[1])
+            }
+
             writeLock.lock()
             isRunningStdio = false
+            self.outputFD = STDOUT_FILENO
             writeLock.unlock()
         }
 
-        while let line = readLine(strippingNewline: true) {
-            let trimmed = line.trimmingCharacters(in: .whitespacesAndNewlines)
-            if trimmed.isEmpty { continue }
+        var lineBuffer = Data()
+        var readBuf = [UInt8](repeating: 0, count: 4096)
 
-            // Run potentially blocking calls (`tools/call`, `tasks/result`) asynchronously
-            // so `ping`, `tasks/get`, `tasks/list`, and `tasks/cancel` stay responsive.
-            if shouldDispatchConcurrently(trimmed) {
-                workQueue.async { [weak self] in
-                    if let responseLine = self?.handleMessageLine(trimmed) {
-                        self?.writeStdoutLine(responseLine)
-                    }
+        while true {
+            if canExitNow() { break }
+
+            var pollFDs: [pollfd] = [
+                pollfd(fd: inputFD, events: Int16(POLLIN), revents: 0)
+            ]
+            if hasWakeupPipe {
+                pollFDs.append(pollfd(fd: wakeupPipe[0], events: Int16(POLLIN), revents: 0))
+            }
+
+            let ready = poll(&pollFDs, nfds_t(pollFDs.count), -1)
+            if ready < 0 {
+                if errno == EINTR { continue }
+                break
+            }
+
+            if hasWakeupPipe && (pollFDs[1].revents & Int16(POLLIN)) != 0 {
+                var drain = [UInt8](repeating: 0, count: 64)
+                while Darwin.read(wakeupPipe[0], &drain, drain.count) > 0 {}
+            }
+
+            let inputEvents = pollFDs[0].revents
+            if (inputEvents & Int16(POLLNVAL)) != 0 {
+                break
+            }
+            if (inputEvents & Int16(POLLIN | POLLHUP | POLLERR)) != 0 {
+                let n = Darwin.read(inputFD, &readBuf, readBuf.count)
+                if n < 0 {
+                    if errno == EINTR { continue }
+                    break
                 }
-            } else if let responseLine = handleMessageLine(trimmed) {
-                writeStdoutLine(responseLine)
+                if n == 0 {
+                    if !lineBuffer.isEmpty {
+                        dispatchStdioLine(String(decoding: lineBuffer, as: UTF8.self))
+                    }
+                    break
+                }
+
+                lineBuffer.append(contentsOf: readBuf[0..<n])
+                while let newlineIndex = lineBuffer.firstIndex(of: 0x0A) {
+                    let lineData = lineBuffer[..<newlineIndex]
+                    lineBuffer.removeSubrange(...newlineIndex)
+                    dispatchStdioLine(String(decoding: lineData, as: UTF8.self))
+                }
+            }
+
+            if canExitNow() { break }
+        }
+    }
+
+    private func dispatchStdioLine(_ line: String) {
+        let trimmed = line.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmed.isEmpty { return }
+
+        // Run potentially blocking calls (`tools/call`, `tasks/result`) asynchronously
+        // so `ping`, `tasks/get`, `tasks/list`, and `tasks/cancel` stay responsive.
+        if shouldDispatchConcurrently(trimmed) {
+            taskLock.lock()
+            inFlightRequests += 1
+            taskLock.unlock()
+
+            workQueue.async { [weak self] in
+                guard let self else { return }
+                defer {
+                    self.finishInFlightRequest()
+                }
+                if let responseLine = self.handleMessageLine(trimmed) {
+                    self.writeStdoutLine(responseLine)
+                }
+            }
+        } else if let responseLine = handleMessageLine(trimmed) {
+            writeStdoutLine(responseLine)
+            checkAndTriggerExitIfReady()
+        }
+    }
+
+    private func canExitNow() -> Bool {
+        taskLock.lock()
+        defer { taskLock.unlock() }
+        return canExitNowLocked()
+    }
+
+    private func canExitNowLocked(now: Date = Date()) -> Bool {
+        guard exitRequested else { return false }
+        if inFlightRequests > 0 { return false }
+        for entry in tasks.values {
+            if !entry.isTerminal { return false }
+            if !entry.resultDelivered,
+               let completedDate = entry.completedDate,
+               now.timeIntervalSince(completedDate) < taskResultGraceSeconds {
+                return false
             }
         }
+        return true
+    }
+
+    /// Must be called while holding `taskLock`. Signals the non-blocking wakeup pipe
+    /// immediately under the lock (preventing FD-close reuse races) if ready to exit,
+    /// or returns a grace delay if only waiting on undelivered terminal task results.
+    private func triggerExitOrComputeGraceLocked(now: Date = Date()) -> TimeInterval? {
+        guard exitRequested else { return nil }
+        if canExitNowLocked(now: now) {
+            Self.signalWakeupPipe(wakeupWriteFD)
+            return nil
+        }
+        guard inFlightRequests == 0 else { return nil }
+        var maxRemainingGrace: TimeInterval = 0
+        for entry in tasks.values {
+            if !entry.isTerminal { return nil }
+            if !entry.resultDelivered, let completedDate = entry.completedDate {
+                let remaining = taskResultGraceSeconds - now.timeIntervalSince(completedDate)
+                if remaining > maxRemainingGrace {
+                    maxRemainingGrace = remaining
+                }
+            }
+        }
+        return maxRemainingGrace > 0 ? maxRemainingGrace : nil
+    }
+
+    private func scheduleGraceWakeup(after delay: TimeInterval) {
+        taskLock.lock()
+        guard exitRequested, wakeupWriteFD >= 0 else {
+            taskLock.unlock()
+            return
+        }
+        graceWakeupWorkItem?.cancel()
+        let item = DispatchWorkItem { [weak self] in
+            self?.checkAndTriggerExitIfReady()
+        }
+        graceWakeupWorkItem = item
+        taskLock.unlock()
+        progressQueue.asyncAfter(deadline: .now() + delay + 0.01, execute: item)
+    }
+
+    private func checkAndTriggerExitIfReady() {
+        taskLock.lock()
+        let graceDelay = triggerExitOrComputeGraceLocked()
+        taskLock.unlock()
+        if let graceDelay {
+            scheduleGraceWakeup(after: graceDelay)
+        }
+    }
+
+    private func finishInFlightRequest() {
+        taskLock.lock()
+        inFlightRequests = max(0, inFlightRequests - 1)
+        let graceDelay = triggerExitOrComputeGraceLocked()
+        taskLock.unlock()
+        if let graceDelay {
+            scheduleGraceWakeup(after: graceDelay)
+        }
+    }
+
+    private static func signalWakeupPipe(_ fd: Int32) {
+        guard fd >= 0 else { return }
+        var byte: UInt8 = 1
+        _ = Darwin.write(fd, &byte, 1)
     }
 
     private func shouldDispatchConcurrently(_ line: String) -> Bool {
@@ -680,7 +899,9 @@ public final class MCPServer: @unchecked Sendable {
                 existing.statusMessage = isError
                     ? "μdiff review failed."
                     : "Review finished."
-                existing.lastUpdatedAt = Self.iso8601Now()
+                let finishedAt = Date()
+                existing.lastUpdatedAt = Self.iso8601Now(finishedAt)
+                existing.completedDate = finishedAt
                 existing.toolResult = toolResult
                 waitersToSignal = existing.waiters
                 existing.waiters.removeAll()
@@ -694,6 +915,7 @@ public final class MCPServer: @unchecked Sendable {
             for waiter in waitersToSignal {
                 waiter.signal()
             }
+            self.checkAndTriggerExitIfReady()
         }
 
         let immediateResponse = request.waitForReview
@@ -759,7 +981,10 @@ public final class MCPServer: @unchecked Sendable {
             } else {
                 entry.status = "cancelled"
                 entry.statusMessage = "The task was cancelled by request."
-                entry.lastUpdatedAt = Self.iso8601Now()
+                let cancelledAt = Date()
+                entry.lastUpdatedAt = Self.iso8601Now(cancelledAt)
+                entry.completedDate = cancelledAt
+                entry.resultDelivered = true
                 waitersToSignal = entry.waiters
                 entry.waiters.removeAll()
                 updatedTaskDict = entry.toTaskDictionary()
@@ -806,6 +1031,7 @@ public final class MCPServer: @unchecked Sendable {
         taskLock.lock()
         let finalStatus = tasks[taskID]?.status
         let finalResult = tasks[taskID]?.toolResult
+        tasks[taskID]?.resultDelivered = true
         taskLock.unlock()
 
         if finalStatus == "cancelled" {

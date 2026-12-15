@@ -337,7 +337,17 @@ if options.mode == .mcp {
     let server = MCPServer { request in
         try dispatchToRunningOrNewApp(request)
     }
+    var binaryMonitor: BinaryChangeMonitor?
+    if let execPath = BinaryChangeMonitor.currentExecutablePath() {
+        let monitor = BinaryChangeMonitor(path: execPath) { [weak server] in
+            fputs("μdiff: executable updated on disk; exiting MCP server once idle.\n", stderr)
+            server?.requestGracefulExit()
+        }
+        monitor.start()
+        binaryMonitor = monitor
+    }
     server.runStdioLoop()
+    binaryMonitor?.stop()
     exit(0)
 }
 

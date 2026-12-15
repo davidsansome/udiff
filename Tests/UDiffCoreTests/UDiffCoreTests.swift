@@ -1722,4 +1722,269 @@ final class UDiffCoreTests: XCTestCase {
             XCTAssertGreaterThan(510 - targetY, 36)
         }
     }
+
+    // MARK: - BinaryChangeMonitor & MCP Graceful Auto-Exit
+
+    private final class LockedBox<T>: @unchecked Sendable {
+        private let lock = NSLock()
+        private var value: T
+
+        init(_ value: T) {
+            self.value = value
+        }
+
+        func withLock<R>(_ body: (inout T) -> R) -> R {
+            lock.lock()
+            defer { lock.unlock() }
+            return body(&value)
+        }
+    }
+
+    private func readPipeUntil(fd: Int32, contains needle: String, timeout: TimeInterval = 2.0) -> String {
+        var collected = ""
+        var buf = [UInt8](repeating: 0, count: 4096)
+        let deadline = Date().addingTimeInterval(timeout)
+        while Date() < deadline && !collected.contains(needle) {
+            let remainingMs = max(1, Int32(deadline.timeIntervalSinceNow * 1000))
+            var pfd = pollfd(fd: fd, events: Int16(POLLIN), revents: 0)
+            let rc = poll(&pfd, 1, remainingMs)
+            if rc <= 0 { break }
+            let n = Darwin.read(fd, &buf, buf.count)
+            if n <= 0 { break }
+            collected += String(decoding: buf[0..<n], as: UTF8.self)
+        }
+        return collected
+    }
+
+    func testBinaryChangeMonitorDetectsAtomicBundleSwap() throws {
+        let tmpRoot = FileManager.default.temporaryDirectory
+            .appendingPathComponent("udiff-monitor-swap-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tmpRoot, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tmpRoot) }
+
+        let targetApp = tmpRoot.appendingPathComponent("μdiff.app", isDirectory: true)
+        let targetBinDir = targetApp.appendingPathComponent("Contents/MacOS", isDirectory: true)
+        let targetBin = targetBinDir.appendingPathComponent("udiff")
+        try FileManager.default.createDirectory(at: targetBinDir, withIntermediateDirectories: true)
+        try Data("v1".utf8).write(to: targetBin)
+
+        let stageApp = tmpRoot.appendingPathComponent(".μdiff.app.staging", isDirectory: true)
+        let stageBinDir = stageApp.appendingPathComponent("Contents/MacOS", isDirectory: true)
+        let stageBin = stageBinDir.appendingPathComponent("udiff")
+        try FileManager.default.createDirectory(at: stageBinDir, withIntermediateDirectories: true)
+        try Data("v2-updated".utf8).write(to: stageBin)
+
+        let changed = expectation(description: "BinaryChangeMonitor fires on atomic bundle swap")
+        let fireCount = LockedBox(0)
+
+        let monitor = BinaryChangeMonitor(path: targetBin.path, pollInterval: 0.1, settleDelay: 0.02) {
+            let count = fireCount.withLock { count -> Int in
+                count += 1
+                return count
+            }
+            if count == 1 {
+                changed.fulfill()
+            }
+        }
+        monitor.start()
+        defer { monitor.stop() }
+
+        // Allow monitor startup to register vnode/stat snapshot before swapping
+        Thread.sleep(forTimeInterval: 0.05)
+
+        // Atomically swap bundle directories just like scripts/build-app.sh --install
+        let swapRC = stageApp.path.withCString { src in
+            targetApp.path.withCString { dst in
+                renamex_np(src, dst, UInt32(RENAME_SWAP))
+            }
+        }
+        XCTAssertEqual(swapRC, 0, "renamex_np(RENAME_SWAP) should succeed on macOS")
+        try FileManager.default.removeItem(at: stageApp)
+
+        wait(for: [changed], timeout: 2.0)
+        XCTAssertEqual(try String(contentsOf: targetBin, encoding: .utf8), "v2-updated")
+        XCTAssertEqual(fireCount.withLock { $0 }, 1)
+    }
+
+    func testBinaryChangeMonitorDetectsInPlaceWrite() throws {
+        let tmpRoot = FileManager.default.temporaryDirectory
+            .appendingPathComponent("udiff-monitor-write-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tmpRoot, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tmpRoot) }
+
+        let bin = tmpRoot.appendingPathComponent("udiff")
+        try Data("initial".utf8).write(to: bin)
+
+        let changed = expectation(description: "BinaryChangeMonitor fires on in-place write")
+        let monitor = BinaryChangeMonitor(path: bin.path, pollInterval: 1.0, settleDelay: 0.02) {
+            changed.fulfill()
+        }
+        monitor.start()
+        defer { monitor.stop() }
+
+        Thread.sleep(forTimeInterval: 0.05)
+        try Data("modified-binary".utf8).write(to: bin)
+
+        wait(for: [changed], timeout: 2.0)
+    }
+
+    func testMCPServerGracefulExitWhenIdle() {
+        var inPipe: [Int32] = [-1, -1]
+        var outPipe: [Int32] = [-1, -1]
+        XCTAssertEqual(pipe(&inPipe), 0)
+        XCTAssertEqual(pipe(&outPipe), 0)
+        let inReadFD = inPipe[0]
+        let inWriteFD = inPipe[1]
+        let outReadFD = outPipe[0]
+        let outWriteFD = outPipe[1]
+        defer {
+            close(inReadFD); close(inWriteFD)
+            close(outReadFD); close(outWriteFD)
+        }
+
+        let server = MCPServer { _ in IPCResponse(ok: true) }
+        let loopExited = expectation(description: "MCP stdio loop exits cleanly when idle")
+
+        DispatchQueue.global(qos: .userInitiated).async {
+            server.runStdioLoop(inputFD: inReadFD, outputFD: outWriteFD)
+            loopExited.fulfill()
+        }
+
+        let ping = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"ping\"}\n"
+        _ = ping.withCString { Darwin.write(inWriteFD, $0, strlen($0)) }
+
+        let response = readPipeUntil(fd: outReadFD, contains: "\"id\":1")
+        XCTAssertTrue(response.contains("\"id\":1"))
+
+        // Trigger graceful exit while stdin pipe is still open
+        server.requestGracefulExit()
+        wait(for: [loopExited], timeout: 2.0)
+    }
+
+    func testMCPServerGracefulExitDefersUntilActiveReviewFinishes() {
+        var inPipe: [Int32] = [-1, -1]
+        var outPipe: [Int32] = [-1, -1]
+        XCTAssertEqual(pipe(&inPipe), 0)
+        XCTAssertEqual(pipe(&outPipe), 0)
+        let inReadFD = inPipe[0]
+        let inWriteFD = inPipe[1]
+        let outReadFD = outPipe[0]
+        let outWriteFD = outPipe[1]
+        defer {
+            close(inReadFD); close(inWriteFD)
+            close(outReadFD); close(outWriteFD)
+        }
+
+        let reviewStarted = DispatchSemaphore(value: 0)
+        let releaseReview = DispatchSemaphore(value: 0)
+        let server = MCPServer { request in
+            reviewStarted.signal()
+            releaseReview.wait()
+            let result = ReviewSessionResult(
+                id: request.id,
+                title: "Test Review",
+                source: "/tmp/repo",
+                status: "submitted",
+                comments: []
+            )
+            return IPCResponse(ok: true, review: result)
+        }
+
+        let loopExited = expectation(description: "MCP stdio loop exits after active review completes")
+        let didExit = LockedBox(false)
+
+        DispatchQueue.global(qos: .userInitiated).async {
+            server.runStdioLoop(inputFD: inReadFD, outputFD: outWriteFD)
+            didExit.withLock { $0 = true }
+            loopExited.fulfill()
+        }
+
+        // Start a blocking review_diff call
+        let reviewReq = "{\"jsonrpc\":\"2.0\",\"id\":10,\"method\":\"tools/call\",\"params\":{\"name\":\"review_diff\",\"arguments\":{\"repo\":\"/tmp/repo\"}}}\n"
+        _ = reviewReq.withCString { Darwin.write(inWriteFD, $0, strlen($0)) }
+        XCTAssertEqual(reviewStarted.wait(timeout: .now() + 2.0), .success)
+
+        // Request graceful exit while review is active — server must NOT exit yet
+        server.requestGracefulExit()
+
+        // Verify server stays responsive to ping while waiting for review
+        let ping = "{\"jsonrpc\":\"2.0\",\"id\":11,\"method\":\"ping\"}\n"
+        _ = ping.withCString { Darwin.write(inWriteFD, $0, strlen($0)) }
+        let pingResp = readPipeUntil(fd: outReadFD, contains: "\"id\":11")
+        XCTAssertTrue(pingResp.contains("\"id\":11"))
+        XCTAssertFalse(didExit.withLock { $0 }, "MCPServer should not exit while review_diff is in flight")
+
+        // Finish the review and verify both response delivery and clean loop exit
+        releaseReview.signal()
+        let reviewResp = readPipeUntil(fd: outReadFD, contains: "\"id\":10")
+        XCTAssertTrue(reviewResp.contains("\"id\":10"))
+        XCTAssertTrue(reviewResp.contains("Test Review"))
+
+        wait(for: [loopExited], timeout: 2.0)
+    }
+
+    func testMCPServerGracefulExitDefersUntilBackgroundTaskCompletesAndDeliversResult() throws {
+        var inPipe: [Int32] = [-1, -1]
+        var outPipe: [Int32] = [-1, -1]
+        XCTAssertEqual(pipe(&inPipe), 0)
+        XCTAssertEqual(pipe(&outPipe), 0)
+        let inReadFD = inPipe[0]
+        let inWriteFD = inPipe[1]
+        let outReadFD = outPipe[0]
+        let outWriteFD = outPipe[1]
+        defer {
+            close(inReadFD); close(inWriteFD)
+            close(outReadFD); close(outWriteFD)
+        }
+
+        let reviewStarted = DispatchSemaphore(value: 0)
+        let releaseReview = DispatchSemaphore(value: 0)
+        let server = MCPServer(taskResultGraceSeconds: 2.0) { request in
+            reviewStarted.signal()
+            releaseReview.wait()
+            let result = ReviewSessionResult(
+                id: request.id,
+                title: "Task Review",
+                source: "/tmp/repo",
+                status: "submitted",
+                comments: []
+            )
+            return IPCResponse(ok: true, review: result)
+        }
+
+        let loopExited = expectation(description: "MCP stdio loop exits after background task result is delivered")
+        DispatchQueue.global(qos: .userInitiated).async {
+            server.runStdioLoop(inputFD: inReadFD, outputFD: outWriteFD)
+            loopExited.fulfill()
+        }
+
+        // Start a task-augmented review_diff call
+        let taskReq = "{\"jsonrpc\":\"2.0\",\"id\":20,\"method\":\"tools/call\",\"params\":{\"name\":\"review_diff\",\"arguments\":{\"repo\":\"/tmp/repo\"},\"task\":{}}}\n"
+        _ = taskReq.withCString { Darwin.write(inWriteFD, $0, strlen($0)) }
+
+        let createChunk = readPipeUntil(fd: outReadFD, contains: "\n")
+        let createLine = createChunk.components(separatedBy: "\n").first ?? ""
+        let createJSON = try XCTUnwrap(
+            JSONSerialization.jsonObject(with: Data(createLine.utf8)) as? [String: Any]
+        )
+        let taskDict = try XCTUnwrap((createJSON["result"] as? [String: Any])?["task"] as? [String: Any])
+        let taskID = try XCTUnwrap(taskDict["taskId"] as? String)
+
+        XCTAssertEqual(reviewStarted.wait(timeout: .now() + 2.0), .success)
+
+        // Request graceful exit while background task is working
+        server.requestGracefulExit()
+
+        // Complete the review, then fetch tasks/result — server should still be alive to serve it
+        releaseReview.signal()
+
+        let resultReq = "{\"jsonrpc\":\"2.0\",\"id\":21,\"method\":\"tasks/result\",\"params\":{\"taskId\":\"\(taskID)\"}}\n"
+        _ = resultReq.withCString { Darwin.write(inWriteFD, $0, strlen($0)) }
+
+        let collected = readPipeUntil(fd: outReadFD, contains: "\"id\":21")
+        XCTAssertTrue(collected.contains("\"id\":21"))
+        XCTAssertTrue(collected.contains("Task Review"))
+
+        wait(for: [loopExited], timeout: 2.0)
+    }
 }

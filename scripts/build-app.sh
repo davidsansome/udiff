@@ -98,15 +98,46 @@ PLIST
 echo "Built $APP_DIR"
 
 if [ "$INSTALL" = true ]; then
-  echo "Installing /Applications/$APP_NAME..."
-  rm -rf /Applications/udiff.app "/Applications/$APP_NAME"
-  cp -R "$APP_DIR" "/Applications/$APP_NAME"
+  TARGET_APP="/Applications/$APP_NAME"
+  STAGE_APP="/Applications/.${APP_NAME}.staging.$$"
+  TMP_LINK="$HOME/.local/bin/.udiff-link.tmp.$$"
+  cleanup_staging() {
+    rm -rf "$STAGE_APP" "$TMP_LINK"
+  }
+  trap cleanup_staging EXIT
+
+  echo "Installing $TARGET_APP..."
+  rm -rf "$STAGE_APP"
+  cp -R "$APP_DIR" "$STAGE_APP"
+
+  if [ -e "$TARGET_APP" ]; then
+    # Atomically swap the staged bundle with the installed bundle via macOS renamex_np(RENAME_SWAP)
+    # so /Applications/μdiff.app is never missing or partially written during replacement.
+    python3 - "$STAGE_APP" "$TARGET_APP" <<'PY'
+import ctypes, os, sys
+
+src, dst = sys.argv[1].encode("utf-8"), sys.argv[2].encode("utf-8")
+libc = ctypes.CDLL("/usr/lib/libSystem.B.dylib", use_errno=True)
+libc.renamex_np.argtypes = [ctypes.c_char_p, ctypes.c_char_p, ctypes.c_uint]
+libc.renamex_np.restype = ctypes.c_int
+
+RENAME_SWAP = 0x00000002
+if libc.renamex_np(src, dst, RENAME_SWAP) != 0:
+    err = ctypes.get_errno()
+    raise OSError(err, os.strerror(err))
+PY
+    rm -rf "$STAGE_APP"
+  else
+    mv "$STAGE_APP" "$TARGET_APP"
+  fi
+
+  rm -rf /Applications/udiff.app
   # Nudge Finder/Dock to refresh the cached app icon
-  touch "/Applications/$APP_NAME"
+  touch "$TARGET_APP"
 
   echo "Installing CLI symlinks at ~/.local/bin/{μdiff,µdiff,udiff}..."
   mkdir -p "$HOME/.local/bin"
-  TARGET_BIN="/Applications/$APP_NAME/Contents/MacOS/udiff"
+  TARGET_BIN="$TARGET_APP/Contents/MacOS/udiff"
   # U+03BC (Greek small letter mu), U+00B5 (micro sign / Option+M), and ASCII fallback.
   # Remove any stale U+00B5 entry first so case-insensitive APFS keeps the U+03BC name
   # (APFS case-folding maps U+00B5 -> U+03BC automatically; case-sensitive volumes get both).
@@ -115,7 +146,10 @@ if [ "$INSTALL" = true ]; then
   if [ ! -e "$HOME/.local/bin/"$'\xc2\xb5diff' ]; then
     ln -s "$TARGET_BIN" "$HOME/.local/bin/"$'\xc2\xb5diff'
   fi
-  ln -sf "$TARGET_BIN" "$HOME/.local/bin/udiff"
+  # Atomically replace ~/.local/bin/udiff (used by MCP configs) so respawn never hits ENOENT.
+  rm -f "$TMP_LINK"
+  ln -s "$TARGET_BIN" "$TMP_LINK"
+  mv -f "$TMP_LINK" "$HOME/.local/bin/udiff"
 
   echo "Installing agent skill for Antigravity & Claude Code..."
   mkdir -p "$HOME/.gemini/config/skills/udiff" "$HOME/.claude/skills/udiff"
