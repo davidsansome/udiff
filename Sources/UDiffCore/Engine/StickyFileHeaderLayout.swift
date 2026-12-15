@@ -71,8 +71,22 @@ public enum StickyFileHeaderLayout {
         let candidateIndex = lo - 1
         guard candidateIndex >= 0 else { return nil }
 
-        let section = sections[candidateIndex]
-        guard section.headerHeight > 0, scrollTopY < section.stickyEndY else {
+        return state(
+            forScrollTopY: scrollTopY,
+            section: sections[candidateIndex],
+            shadowFadeDistance: shadowFadeDistance
+        )
+    }
+
+    /// Computes the pinned header state for a single candidate section whose `headerMinY < scrollTopY`.
+    public static func state(
+        forScrollTopY scrollTopY: CGFloat,
+        section: StickyFileSection,
+        shadowFadeDistance: CGFloat = defaultShadowFadeDistance
+    ) -> StickyFileHeaderState? {
+        guard section.headerHeight > 0,
+              scrollTopY > section.headerMinY,
+              scrollTopY < section.stickyEndY else {
             return nil
         }
 

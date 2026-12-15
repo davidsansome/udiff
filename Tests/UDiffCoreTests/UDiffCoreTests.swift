@@ -1673,6 +1673,15 @@ final class UDiffCoreTests: XCTestCase {
         // Past last file -> hidden
         XCTAssertNil(StickyFileHeaderLayout.state(forScrollTopY: 500, sections: sections))
         XCTAssertNil(StickyFileHeaderLayout.state(forScrollTopY: 600, sections: sections))
+
+        // Direct single-section lookup matches array lookup and rejects scrollTopY <= headerMinY
+        let sectionA = sections[0]
+        XCTAssertNil(StickyFileHeaderLayout.state(forScrollTopY: 14, section: sectionA))
+        XCTAssertEqual(
+            StickyFileHeaderLayout.state(forScrollTopY: 224, section: sectionA),
+            pushingOff
+        )
+        XCTAssertNil(StickyFileHeaderLayout.state(forScrollTopY: 250, section: sectionA))
     }
 
     func testStickyFileHeaderCenteredScrollAccountsForPinnedHeader() {

@@ -160,6 +160,9 @@ private final class StickyHeaderShadowView: NSView {
 
     override func draw(_ dirtyRect: NSRect) {
         guard let ctx = NSGraphicsContext.current?.cgContext, bounds.height > 0, bounds.width > 0 else { return }
+        ctx.saveGState()
+        defer { ctx.restoreGState() }
+        ctx.clip(to: bounds)
         let isDark = effectiveAppearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
         let topAlpha: CGFloat = isDark ? 0.30 : 0.11
         let colors = [
@@ -194,6 +197,7 @@ private final class StickyFileHeaderOverlayView: NSView {
         wantsLayer = true
         clipsToBounds = true
         isHidden = true
+        shadowView.clipsToBounds = true
         shadowView.isHidden = true
         addSubview(shadowView)
     }
@@ -594,7 +598,6 @@ struct NativeDiffTableView: NSViewRepresentable {
         private var fileYRange: [(fileID: String, minY: CGFloat, maxY: CGFloat)] = []
         private var fileRowSpans: [(file: FileDiff, headerRow: Int, footerRow: Int)] = []
         private var fileByID: [String: FileDiff] = [:]
-        private var stickyFileSections: [StickyFileSection] = []
         private var currentStickyState: StickyFileHeaderState?
         private var currentStickyFileID: String?
         private var fontSize: CGFloat = 11.0
@@ -1145,26 +1148,52 @@ struct NativeDiffTableView: NSViewRepresentable {
             tableView?.reloadData()
             // Resolve file section row rects before laying out visible row views so
             // NSTableView does not place row views at stale estimated Y-offsets.
-            rebuildStickyFileSections()
+            if let tableView {
+                let rowCount = min(flatRows.count, tableView.numberOfRows)
+                for span in fileRowSpans where span.headerRow < rowCount && span.footerRow < rowCount {
+                    _ = tableView.rect(ofRow: span.headerRow)
+                    _ = tableView.rect(ofRow: span.footerRow)
+                }
+            }
             tableView?.layoutSubtreeIfNeeded()
         }
 
-        private func rebuildStickyFileSections() {
-            guard let tableView else {
-                stickyFileSections = []
-                return
+        /// Queries `NSTableView.rect(ofRow:)` live for the active file section at `scrollTopY`.
+        /// NSTableView lazily refines estimated row Y-offsets as rows are scrolled into view,
+        /// so caching section rects at `reloadData()` time drifts from the actual rendered rows.
+        private func liveStickyFileSection(forScrollTopY scrollTopY: CGFloat) -> StickyFileSection? {
+            guard let tableView, !fileRowSpans.isEmpty else { return nil }
+            let rowCount = min(flatRows.count, tableView.numberOfRows)
+            guard rowCount > 0 else { return nil }
+
+            var lo = 0
+            var hi = fileRowSpans.count
+            while lo < hi {
+                let mid = (lo + hi) / 2
+                let headerRow = fileRowSpans[mid].headerRow
+                guard headerRow < rowCount else {
+                    hi = mid
+                    continue
+                }
+                if tableView.rect(ofRow: headerRow).minY < scrollTopY {
+                    lo = mid + 1
+                } else {
+                    hi = mid
+                }
             }
-            stickyFileSections = fileRowSpans.compactMap { span in
-                guard span.headerRow < flatRows.count, span.footerRow < flatRows.count else { return nil }
-                let headerRect = tableView.rect(ofRow: span.headerRow)
-                let footerRect = tableView.rect(ofRow: span.footerRow)
-                return StickyFileSection(
-                    fileID: span.file.id,
-                    headerMinY: headerRect.minY,
-                    headerHeight: headerRect.height,
-                    stickyEndY: footerRect.minY
-                )
-            }
+            let candidateIndex = lo - 1
+            guard candidateIndex >= 0 else { return nil }
+
+            let span = fileRowSpans[candidateIndex]
+            guard span.headerRow < rowCount, span.footerRow < rowCount else { return nil }
+            let headerRect = tableView.rect(ofRow: span.headerRow)
+            let footerRect = tableView.rect(ofRow: span.footerRow)
+            return StickyFileSection(
+                fileID: span.file.id,
+                headerMinY: headerRect.minY,
+                headerHeight: headerRect.height,
+                stickyEndY: footerRect.minY
+            )
         }
 
         private func updateStickyHeader(forceContentRefresh: Bool) {
@@ -1172,10 +1201,12 @@ struct NativeDiffTableView: NSViewRepresentable {
             containerView.updateStickyHeaderOverlayFrame()
 
             let scrollTopY = scrollView.contentView.bounds.minY + scrollView.contentInsets.top
-            let state = StickyFileHeaderLayout.state(
-                forScrollTopY: scrollTopY,
-                sections: stickyFileSections
-            )
+            let state = liveStickyFileSection(forScrollTopY: scrollTopY).flatMap { section in
+                StickyFileHeaderLayout.state(
+                    forScrollTopY: scrollTopY,
+                    section: section
+                )
+            }
             currentStickyState = state
 
             guard let state, let file = fileByID[state.fileID] else {
