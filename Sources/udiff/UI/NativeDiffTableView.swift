@@ -603,6 +603,8 @@ struct NativeDiffTableView: NSViewRepresentable {
         private var commentCardRowIndices = IndexSet()
         private var imageDiffRowIndices = IndexSet()
         private var lastMeasuredImageCardWidth: Int = 0
+        private var commentHeightsPending = false
+        private var imageHeightsPending = false
         private struct CachedCommentHeight {
             let body: String
             let paneWidthBucket: Int
@@ -2151,19 +2153,19 @@ struct NativeDiffTableView: NSViewRepresentable {
         func tableViewColumnDidResize(_ notification: Notification) {
             containerView?.updateStickyHeaderOverlayFrame()
             guard let tableView else { return }
-            var changedIndices = IndexSet()
+            let alreadyScheduled = commentHeightsPending || imageHeightsPending
             if !commentCardRowIndices.isEmpty {
                 let bucket = Int(max(180, currentCommentPaneWidth() - 1).rounded())
                 if bucket != lastMeasuredCommentPaneWidth {
                     lastMeasuredCommentPaneWidth = bucket
-                    changedIndices.formUnion(commentCardRowIndices)
+                    commentHeightsPending = true
                 }
             }
             if !imageDiffRowIndices.isEmpty {
                 let cardBucket = Int((currentImageCardWidth() / 16.0).rounded()) * 16
                 if cardBucket != lastMeasuredImageCardWidth {
                     lastMeasuredImageCardWidth = cardBucket
-                    changedIndices.formUnion(imageDiffRowIndices)
+                    imageHeightsPending = true
                     let visibleRows = tableView.rows(in: tableView.visibleRect)
                     if visibleRows.length > 0 {
                         for row in visibleRows.location..<(visibleRows.location + visibleRows.length)
@@ -2176,8 +2178,25 @@ struct NativeDiffTableView: NSViewRepresentable {
                     }
                 }
             }
-            guard !changedIndices.isEmpty else { return }
-            tableView.noteHeightOfRows(withIndexesChanged: changedIndices)
+            guard !alreadyScheduled, commentHeightsPending || imageHeightsPending else { return }
+            // NSTableView is still tiling when it reports a column resize. Noting new heights at that point
+            // resizes the rows but not the cells inside them, so wait until it has finished.
+            DispatchQueue.main.async { [weak self] in
+                self?.applyPendingRowHeights()
+            }
+        }
+
+        private func applyPendingRowHeights() {
+            // Read the indices now: the rows may have been rebuilt since this was scheduled.
+            var rows = IndexSet()
+            if commentHeightsPending { rows.formUnion(commentCardRowIndices) }
+            if imageHeightsPending { rows.formUnion(imageDiffRowIndices) }
+            commentHeightsPending = false
+            imageHeightsPending = false
+            guard let tableView else { return }
+            rows.formIntersection(IndexSet(integersIn: 0..<tableView.numberOfRows))
+            guard !rows.isEmpty else { return }
+            tableView.noteHeightOfRows(withIndexesChanged: rows)
             recomputeFileYRangesFromTable()
             updateStickyHeader(forceContentRefresh: false)
         }
