@@ -78,7 +78,7 @@ public final class ReviewStore: Sendable {
         let normalizedFilter: String? = repoFilter.flatMap { raw in
             let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
             guard !trimmed.isEmpty else { return nil }
-            if trimmed.hasPrefix("~") || trimmed.hasPrefix("/") {
+            if trimmed.hasPrefix("~") || UDiffPlatform.isAbsolutePath(trimmed) {
                 let expanded = (trimmed as NSString).expandingTildeInPath
                 return URL(fileURLWithPath: expanded).standardizedFileURL.path
             }

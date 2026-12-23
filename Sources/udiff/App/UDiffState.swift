@@ -1,6 +1,9 @@
 import Foundation
 import Observation
 import UDiffCore
+#if os(Windows)
+import ucrt
+#endif
 
 struct CommentTarget: Equatable, Hashable {
     let filePath: String
@@ -913,13 +916,19 @@ final class DiffSession: Identifiable {
         hasSubmitted = true
         let result = buildReviewResult(status: status)
         if status == "submitted" || isReviewRequested || !comments.isEmpty {
-            DispatchQueue.global(qos: .utility).async {
+            let save: @Sendable () -> Void = {
                 do {
                     try ReviewStore.shared.save(result)
                 } catch {
                     fputs("μdiff: warning: failed to persist review \(result.id): \(error.localizedDescription)\n", stderr)
                 }
             }
+            #if os(Windows)
+            // Submitting the last review exits the process straight away, so finish writing first.
+            save()
+            #else
+            DispatchQueue.global(qos: .utility).async(execute: save)
+            #endif
         }
         completionHandler?(IPCResponse(ok: true, review: result))
         completionHandler = nil

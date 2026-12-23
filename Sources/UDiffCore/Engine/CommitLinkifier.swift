@@ -151,9 +151,43 @@ public extension GitRepoLocation {
 /// Detects clickable `http`/`https` URLs, `owner/repo#123` references, and `#123` issue/PR references
 /// inside commit subjects and bodies.
 public enum CommitMessageLinkifier {
+    #if canImport(Darwin)
     private static let linkDetector: NSDataDetector? = try? NSDataDetector(
         types: NSTextCheckingResult.CheckingType.link.rawValue
     )
+
+    private static func detectWebURLs(in text: String, range: NSRange) -> [(range: NSRange, url: URL)] {
+        linkDetector?.matches(in: text, options: [], range: range).compactMap { match in
+            match.url.map { (match.range, $0) }
+        } ?? []
+    }
+    #else
+    private static let webURLRegex = try! NSRegularExpression(
+        pattern: #"https?://[^\s<>"`]+"#,
+        options: [.caseInsensitive]
+    )
+
+    /// `NSDataDetector` only exists on Apple platforms. Matches explicit web URLs and, like it, leaves
+    /// out trailing sentence punctuation and closing brackets that were opened before the URL.
+    private static func detectWebURLs(in text: String, range: NSRange) -> [(range: NSRange, url: URL)] {
+        let nsText = text as NSString
+        return webURLRegex.matches(in: text, options: [], range: range).compactMap { match in
+            var candidate = Substring(nsText.substring(with: match.range))
+            while let last = candidate.last {
+                if ".,;:!?'*_".contains(last) {
+                    candidate.removeLast()
+                } else if let open = [")": "(", "]": "[", "}": "{"][String(last)],
+                          candidate.filter({ $0 == last }).count > candidate.filter({ String($0) == open }).count {
+                    candidate.removeLast()
+                } else {
+                    break
+                }
+            }
+            guard let url = URL(string: String(candidate)), url.host?.isEmpty == false else { return nil }
+            return (NSRange(location: match.range.location, length: candidate.utf16.count), url)
+        }
+    }
+    #endif
     private static let ownerRepoIssueRegex = try! NSRegularExpression(
         pattern: #"([A-Za-z0-9][A-Za-z0-9._-]*)/([A-Za-z0-9][A-Za-z0-9._-]*)#([1-9][0-9]*)"#
     )
@@ -178,22 +212,18 @@ public enum CommitMessageLinkifier {
             }
         }
 
-        // 1. Explicit http:// and https:// URLs via cached NSDataDetector
-        if let detector = linkDetector {
-            for match in detector.matches(in: text, options: [], range: fullRange) {
-                guard let url = match.url,
-                      let scheme = url.scheme?.lowercased(),
-                      (scheme == "http" || scheme == "https") else {
-                    continue
-                }
-                let matchedText = nsText.substring(with: match.range)
-                let lowerMatched = matchedText.lowercased()
-                guard lowerMatched.hasPrefix("http://") || lowerMatched.hasPrefix("https://") else {
-                    continue
-                }
-                if !overlapsExisting(match.range) {
-                    results.append(DetectedTextLink(range: match.range, url: url))
-                }
+        // 1. Explicit http:// and https:// URLs
+        for (range, url) in detectWebURLs(in: text, range: fullRange) {
+            guard let scheme = url.scheme?.lowercased(),
+                  (scheme == "http" || scheme == "https") else {
+                continue
+            }
+            let matchedText = nsText.substring(with: range).lowercased()
+            guard matchedText.hasPrefix("http://") || matchedText.hasPrefix("https://") else {
+                continue
+            }
+            if !overlapsExisting(range) {
+                results.append(DetectedTextLink(range: range, url: url))
             }
         }
 

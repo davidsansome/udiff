@@ -1,5 +1,10 @@
 import Foundation
+#if canImport(Darwin)
 import Darwin
+#elseif os(Windows)
+import ucrt
+import WinSDK
+#endif
 import UDiffCore
 
 // MARK: - CLI Argument Parsing
@@ -132,12 +137,61 @@ func dispatchToRunningOrNewApp(_ request: IPCRequest) throws -> IPCResponse {
                 try? launchGUIAppDirectly(binaryPath: launch.fallbackBinaryPath)
             }
             // Tight 10ms polling for the first 500ms, then 50ms backoff
-            usleep(attempts < 50 ? 10_000 : 50_000)
+            Thread.sleep(forTimeInterval: attempts < 50 ? 0.01 : 0.05)
         }
     }
     return try IPCClient.send(request)
 }
 
+#if os(Windows)
+/// The GUI is a separate windowed executable that ships next to this console one.
+private func guiExecutablePath() -> String {
+    if let override = ProcessInfo.processInfo.environment["UDIFF_GUI"], !override.isEmpty {
+        return override
+    }
+    let cli = UDiffPlatform.executablePath() ?? CommandLine.arguments[0]
+    return URL(fileURLWithPath: cli).resolvingSymlinksInPath()
+        .deletingLastPathComponent().appendingPathComponent("udiff-gui.exe").path
+}
+
+private func launchGUIAppDirectly(binaryPath: String) throws {
+    let nativePath = binaryPath.replacingOccurrences(of: "/", with: "\\")
+    guard FileManager.default.fileExists(atPath: nativePath) else {
+        throw DiffLoadError.fileNotFound(nativePath)
+    }
+
+    func launch(flags: DWORD) -> Bool {
+        var startup = STARTUPINFOW()
+        startup.cb = DWORD(MemoryLayout<STARTUPINFOW>.size)
+        var process = PROCESS_INFORMATION()
+        var commandLine = Array("\"\(nativePath)\"".utf16) + [0]
+        let started = nativePath.withCString(encodedAs: UTF16.self) { path in
+            // No handle inheritance: a GUI holding our stdout pipe would leave whoever is
+            // capturing this command's output (an agent, `git | udiff -`) waiting for EOF.
+            CreateProcessW(path, &commandLine, nil, nil, false, flags, nil, nil, &startup, &process)
+        }
+        if started {
+            // Let the new window come to the front even though this console isn't a GUI process.
+            _ = AllowSetForegroundWindow(process.dwProcessId)
+            CloseHandle(process.hThread)
+            CloseHandle(process.hProcess)
+        }
+        return started
+    }
+
+    // Break away from the caller's job object when permitted, so the window outlives an agent's shell.
+    let base = DWORD(DETACHED_PROCESS) | DWORD(CREATE_NEW_PROCESS_GROUP)
+    guard launch(flags: base | DWORD(CREATE_BREAKAWAY_FROM_JOB)) || launch(flags: base) else {
+        throw IPCError.connectFailed(Int32(bitPattern: GetLastError()))
+    }
+}
+
+private func launchGUIAppInBackground() throws -> (usedOpen: Bool, fallbackBinaryPath: String) {
+    let path = guiExecutablePath()
+    try launchGUIAppDirectly(binaryPath: path)
+    return (usedOpen: false, fallbackBinaryPath: path)
+}
+#else
 private func resolveGUIAppTargets() -> (appBundlePath: String?, binaryPath: String) {
     let execPath = Bundle.main.executablePath ?? ProcessInfo.processInfo.arguments[0]
     let resolvedExec = URL(fileURLWithPath: execPath).resolvingSymlinksInPath().path
@@ -230,6 +284,8 @@ private func launchGUIAppInBackground() throws -> (usedOpen: Bool, fallbackBinar
     return (usedOpen: false, fallbackBinaryPath: targets.binaryPath)
 }
 
+#endif
+
 func resolveSourceSpec(from opts: CLIOptions) throws -> DiffSourceSpec {
     let cwd = FileManager.default.currentDirectoryPath
 
@@ -307,14 +363,17 @@ func isRemoteURL(_ value: String) -> Bool {
 }
 
 func resolvePath(_ path: String, relativeTo cwd: String) -> String {
-    let expanded = (path as NSString).expandingTildeInPath
-    if expanded.hasPrefix("/") { return expanded }
-    return URL(fileURLWithPath: cwd).appendingPathComponent(expanded).standardizedFileURL.path
+    UDiffPlatform.resolvePath(path, relativeTo: cwd)
 }
 
 func printUsage() {
+    #if os(Windows)
+    let platform = "Windows"
+    #else
+    let platform = "macOS"
+    #endif
     let usage = """
-    μdiff \(UDiffVersion.current) — Lightweight native macOS side-by-side diff viewer
+    μdiff \(UDiffVersion.current) — Lightweight native \(platform) side-by-side diff viewer
 
     USAGE:
       μdiff                                   Open working tree (or HEAD) of current git repo
@@ -331,7 +390,7 @@ func printUsage() {
       -c, --context <N>        Number of context lines around changes (default: 6)
       -w, --wait               Wait for user to submit inline review comments, then print them
           --format <md|json>   Output format for --wait review comments (default: markdown)
-          --app                Launch the native macOS GUI app directly
+          --app                Launch the native \(platform) GUI app directly
           --mcp                Run as a stdio MCP server (for Antigravity / Claude Code)
       -v, --version            Show version
       -h, --help               Show this help
@@ -340,6 +399,10 @@ func printUsage() {
 }
 
 // MARK: - Main Entry Point
+
+#if os(Windows)
+UDiffPlatform.configureStandardIO()
+#endif
 
 let options = CLIOptions.parse(CommandLine.arguments)
 
@@ -384,8 +447,8 @@ if options.mode == .profile {
             }
             let tHL = (CFAbsoluteTimeGetCurrent() - t2) * 1000
             totalHL += tHL
-            print(String(format: "  %-50s rows=%-5d items=%-4d buildItems=%.1fms highlight=%.1fms (%@)",
-                         (file.newPath as NSString).utf8String!, file.rows.count, items.count, tItems, tHL, file.language.rawValue))
+            print(String(format: "  %@ rows=%-5d items=%-4d buildItems=%.1fms highlight=%.1fms (%@)",
+                         file.newPath.padding(toLength: max(50, file.newPath.count), withPad: " ", startingAt: 0), file.rows.count, items.count, tItems, tHL, file.language.rawValue))
         }
         print(String(format: "Total highlight: %.1f ms | Grand total: %.1f ms", totalHL, tLoad + totalHL))
     } catch {
@@ -396,7 +459,9 @@ if options.mode == .profile {
 }
 
 if options.mode == .mcp {
+    #if canImport(Darwin)
     signal(SIGPIPE, SIG_IGN)
+    #endif
     let server = MCPServer { request in
         try dispatchToRunningOrNewApp(request)
     }
@@ -428,6 +493,24 @@ if options.mode == .app || launchedByFinder {
     } else {
         initial = nil
     }
+    #if os(Windows)
+    // The window lives in udiff-gui.exe; hand it the request (starting it if needed) and return.
+    do {
+        if let initial {
+            let response = try dispatchToRunningOrNewApp(initial)
+            if !response.ok {
+                fputs("μdiff error: \(response.error ?? "unknown error")\n", stderr)
+                exit(1)
+            }
+        } else if !IPCClient.isServerRunning() {
+            _ = try launchGUIAppInBackground()
+        }
+        exit(0)
+    } catch {
+        fputs("μdiff error: \(error.localizedDescription)\n", stderr)
+        exit(1)
+    }
+    #else
     // If another udiff GUI is already running, forward the request and exit cleanly
     let isIsolatedBackgroundLaunch = ProcessInfo.processInfo.environment["UDIFF_BACKGROUND"] == "1"
     if !isIsolatedBackgroundLaunch || IPCPaths.hasCustomSocket {
@@ -453,6 +536,7 @@ if options.mode == .app || launchedByFinder {
         UDiffGUIHost.run(initialRequest: initial)
     }
     exit(0)
+    #endif
 }
 
 // Default CLI mode: send request to running udiff app (or launch it)

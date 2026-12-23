@@ -1807,10 +1807,8 @@ final class UDiffCoreTests: XCTestCase {
         let deadline = Date().addingTimeInterval(timeout)
         while Date() < deadline && !collected.contains(needle) {
             let remainingMs = max(1, Int32(deadline.timeIntervalSinceNow * 1000))
-            var pfd = pollfd(fd: fd, events: Int16(POLLIN), revents: 0)
-            let rc = poll(&pfd, 1, remainingMs)
-            if rc <= 0 { break }
-            let n = Darwin.read(fd, &buf, buf.count)
+            if !waitReadable(fd, timeoutMs: remainingMs) { break }
+            let n = readFD(fd, &buf)
             if n <= 0 { break }
             collected += String(decoding: buf[0..<n], as: UTF8.self)
         }
@@ -1854,6 +1852,12 @@ final class UDiffCoreTests: XCTestCase {
         Thread.sleep(forTimeInterval: 0.05)
 
         // Atomically swap bundle directories just like scripts/build-app.sh --install
+        #if os(Windows)
+        // Windows has no directory swap; an installer moves the old folder aside, then the new one in.
+        let retiredApp = tmpRoot.appendingPathComponent("retired", isDirectory: true)
+        try FileManager.default.moveItem(at: targetApp, to: retiredApp)
+        try FileManager.default.moveItem(at: stageApp, to: targetApp)
+        #else
         let swapRC = stageApp.path.withCString { src in
             targetApp.path.withCString { dst in
                 renamex_np(src, dst, UInt32(RENAME_SWAP))
@@ -1861,6 +1865,7 @@ final class UDiffCoreTests: XCTestCase {
         }
         XCTAssertEqual(swapRC, 0, "renamex_np(RENAME_SWAP) should succeed on macOS")
         try FileManager.default.removeItem(at: stageApp)
+        #endif
 
         wait(for: [changed], timeout: 2.0)
         XCTAssertEqual(try String(contentsOf: targetBin, encoding: .utf8), "v2-updated")
@@ -1892,15 +1897,15 @@ final class UDiffCoreTests: XCTestCase {
     func testMCPServerGracefulExitWhenIdle() {
         var inPipe: [Int32] = [-1, -1]
         var outPipe: [Int32] = [-1, -1]
-        XCTAssertEqual(pipe(&inPipe), 0)
-        XCTAssertEqual(pipe(&outPipe), 0)
+        XCTAssertEqual(makeTestPipe(&inPipe), 0)
+        XCTAssertEqual(makeTestPipe(&outPipe), 0)
         let inReadFD = inPipe[0]
         let inWriteFD = inPipe[1]
         let outReadFD = outPipe[0]
         let outWriteFD = outPipe[1]
         defer {
-            close(inReadFD); close(inWriteFD)
-            close(outReadFD); close(outWriteFD)
+            closeFD(inWriteFD); closeFD(inReadFD) // writer first: EOF releases a blocked reader
+            closeFD(outReadFD); closeFD(outWriteFD)
         }
 
         let server = MCPServer { _ in IPCResponse(ok: true) }
@@ -1912,7 +1917,7 @@ final class UDiffCoreTests: XCTestCase {
         }
 
         let ping = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"ping\"}\n"
-        _ = ping.withCString { Darwin.write(inWriteFD, $0, strlen($0)) }
+        writeFD(inWriteFD, ping)
 
         let response = readPipeUntil(fd: outReadFD, contains: "\"id\":1")
         XCTAssertTrue(response.contains("\"id\":1"))
@@ -1925,15 +1930,15 @@ final class UDiffCoreTests: XCTestCase {
     func testMCPServerGracefulExitDefersUntilActiveReviewFinishes() {
         var inPipe: [Int32] = [-1, -1]
         var outPipe: [Int32] = [-1, -1]
-        XCTAssertEqual(pipe(&inPipe), 0)
-        XCTAssertEqual(pipe(&outPipe), 0)
+        XCTAssertEqual(makeTestPipe(&inPipe), 0)
+        XCTAssertEqual(makeTestPipe(&outPipe), 0)
         let inReadFD = inPipe[0]
         let inWriteFD = inPipe[1]
         let outReadFD = outPipe[0]
         let outWriteFD = outPipe[1]
         defer {
-            close(inReadFD); close(inWriteFD)
-            close(outReadFD); close(outWriteFD)
+            closeFD(inWriteFD); closeFD(inReadFD) // writer first: EOF releases a blocked reader
+            closeFD(outReadFD); closeFD(outWriteFD)
         }
 
         let reviewStarted = DispatchSemaphore(value: 0)
@@ -1962,7 +1967,7 @@ final class UDiffCoreTests: XCTestCase {
 
         // Start a blocking review_diff call
         let reviewReq = "{\"jsonrpc\":\"2.0\",\"id\":10,\"method\":\"tools/call\",\"params\":{\"name\":\"review_diff\",\"arguments\":{\"repo\":\"/tmp/repo\"}}}\n"
-        _ = reviewReq.withCString { Darwin.write(inWriteFD, $0, strlen($0)) }
+        writeFD(inWriteFD, reviewReq)
         XCTAssertEqual(reviewStarted.wait(timeout: .now() + 2.0), .success)
 
         // Request graceful exit while review is active — server must NOT exit yet
@@ -1970,7 +1975,7 @@ final class UDiffCoreTests: XCTestCase {
 
         // Verify server stays responsive to ping while waiting for review
         let ping = "{\"jsonrpc\":\"2.0\",\"id\":11,\"method\":\"ping\"}\n"
-        _ = ping.withCString { Darwin.write(inWriteFD, $0, strlen($0)) }
+        writeFD(inWriteFD, ping)
         let pingResp = readPipeUntil(fd: outReadFD, contains: "\"id\":11")
         XCTAssertTrue(pingResp.contains("\"id\":11"))
         XCTAssertFalse(didExit.withLock { $0 }, "MCPServer should not exit while review_diff is in flight")
@@ -1987,15 +1992,15 @@ final class UDiffCoreTests: XCTestCase {
     func testMCPServerGracefulExitDefersUntilBackgroundTaskCompletesAndDeliversResult() throws {
         var inPipe: [Int32] = [-1, -1]
         var outPipe: [Int32] = [-1, -1]
-        XCTAssertEqual(pipe(&inPipe), 0)
-        XCTAssertEqual(pipe(&outPipe), 0)
+        XCTAssertEqual(makeTestPipe(&inPipe), 0)
+        XCTAssertEqual(makeTestPipe(&outPipe), 0)
         let inReadFD = inPipe[0]
         let inWriteFD = inPipe[1]
         let outReadFD = outPipe[0]
         let outWriteFD = outPipe[1]
         defer {
-            close(inReadFD); close(inWriteFD)
-            close(outReadFD); close(outWriteFD)
+            closeFD(inWriteFD); closeFD(inReadFD) // writer first: EOF releases a blocked reader
+            closeFD(outReadFD); closeFD(outWriteFD)
         }
 
         let reviewStarted = DispatchSemaphore(value: 0)
@@ -2021,7 +2026,7 @@ final class UDiffCoreTests: XCTestCase {
 
         // Start a task-augmented review_diff call
         let taskReq = "{\"jsonrpc\":\"2.0\",\"id\":20,\"method\":\"tools/call\",\"params\":{\"name\":\"review_diff\",\"arguments\":{\"repo\":\"/tmp/repo\"},\"task\":{}}}\n"
-        _ = taskReq.withCString { Darwin.write(inWriteFD, $0, strlen($0)) }
+        writeFD(inWriteFD, taskReq)
 
         let createChunk = readPipeUntil(fd: outReadFD, contains: "\n")
         let createLine = createChunk.components(separatedBy: "\n").first ?? ""
@@ -2040,7 +2045,7 @@ final class UDiffCoreTests: XCTestCase {
         releaseReview.signal()
 
         let resultReq = "{\"jsonrpc\":\"2.0\",\"id\":21,\"method\":\"tasks/result\",\"params\":{\"taskId\":\"\(taskID)\"}}\n"
-        _ = resultReq.withCString { Darwin.write(inWriteFD, $0, strlen($0)) }
+        writeFD(inWriteFD, resultReq)
 
         let collected = readPipeUntil(fd: outReadFD, contains: "\"id\":21")
         XCTAssertTrue(collected.contains("\"id\":21"))
@@ -2257,7 +2262,14 @@ final class UDiffCoreTests: XCTestCase {
         )
         try "should be ignored\n".write(to: tmpDir.appendingPathComponent("ignored.log"), atomically: true, encoding: .utf8)
         try Data([0x89, 0x50, 0x4E, 0x47, 0x00, 0x01]).write(to: tmpDir.appendingPathComponent("icon.bin"))
-        try fm.createSymbolicLink(atPath: tmpDir.appendingPathComponent("link.txt").path, withDestinationPath: "/etc/hosts")
+        let linkPath = tmpDir.appendingPathComponent("link.txt").path
+        #if os(Windows)
+        // Creating symlinks needs Developer Mode or elevation, so only check them where that's possible.
+        let hasSymlink = (try? fm.createSymbolicLink(atPath: linkPath, withDestinationPath: "/etc/hosts")) != nil
+        #else
+        let hasSymlink = true
+        try fm.createSymbolicLink(atPath: linkPath, withDestinationPath: "/etc/hosts")
+        #endif
 
         let docOnlyUntracked = try DiffLoader.loadLocalGit(repoPath: repoPath, revSpec: nil, customTitle: nil)
         XCTAssertEqual(docOnlyUntracked.title, "Working Tree")
@@ -2270,9 +2282,11 @@ final class UDiffCoreTests: XCTestCase {
         XCTAssertEqual(addedFile.newLines, ["struct BrandNew {", "    let x = 1", "}"])
         XCTAssertEqual(SideBySideBuilder.buildDisplayItems(for: addedFile).count, 3)
 
-        let symlinkFile = try XCTUnwrap(docOnlyUntracked.files.first(where: { $0.newPath == "link.txt" }))
-        XCTAssertEqual(symlinkFile.status, .added)
-        XCTAssertEqual(symlinkFile.newLines, ["/etc/hosts"])
+        if hasSymlink {
+            let symlinkFile = try XCTUnwrap(docOnlyUntracked.files.first(where: { $0.newPath == "link.txt" }))
+            XCTAssertEqual(symlinkFile.status, .added)
+            XCTAssertEqual(symlinkFile.newLines, ["/etc/hosts"])
+        }
 
         let binaryFile = try XCTUnwrap(docOnlyUntracked.files.first(where: { $0.newPath == "icon.bin" }))
         XCTAssertEqual(binaryFile.status, .binary)

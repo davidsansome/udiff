@@ -1,5 +1,9 @@
 import Foundation
+#if canImport(Darwin)
 import Darwin
+#elseif os(Windows)
+import ucrt
+#endif
 
 /// Lightweight stdio JSON-RPC 2.0 MCP server (`udiff --mcp`).
 /// Exposes `open_diff`, `open_patch`, `review_diff`, `get_review`, and `get_latest_review` tools
@@ -75,10 +79,19 @@ public final class MCPServer: @unchecked Sendable {
     private let taskLock = NSLock()
     private var tasks: [String: TaskEntry] = [:]
     private var isRunningStdio = false
-    private var outputFD: Int32 = STDOUT_FILENO
+    private var outputFD: Int32 = MCPServer.standardOutputFD
     private var inFlightRequests = 0
     private var exitRequested = false
+    #if os(Windows)
+    private static let standardOutputFD: Int32 = 1
+    /// Wakes the stdio loop; non-nil only while the loop is running.
+    private var inbox: StdioInbox?
+    private var canWakeLoop: Bool { inbox != nil }
+    #else
+    private static let standardOutputFD: Int32 = STDOUT_FILENO
     private var wakeupWriteFD: Int32 = -1
+    private var canWakeLoop: Bool { wakeupWriteFD >= 0 }
+    #endif
     private var graceWakeupWorkItem: DispatchWorkItem?
     private let workQueue = DispatchQueue(label: "udiff.mcp.worker", qos: .userInitiated, attributes: .concurrent)
     private let progressQueue = DispatchQueue(label: "udiff.mcp.progress", qos: .utility)
@@ -118,7 +131,11 @@ public final class MCPServer: @unchecked Sendable {
             guard let base = buf.baseAddress else { return }
             var total = 0
             while total < buf.count {
+                #if os(Windows)
+                let n = Int(_write(fd, base.advanced(by: total), UInt32(min(buf.count - total, 1 << 20))))
+                #else
                 let n = Darwin.write(fd, base.advanced(by: total), buf.count - total)
+                #endif
                 if n < 0 {
                     if errno == EINTR { continue }
                     break
@@ -148,6 +165,93 @@ public final class MCPServer: @unchecked Sendable {
         return formatter.string(from: date)
     }
 
+    #if os(Windows)
+    /// Hands stdin chunks from a blocking reader thread to the stdio loop. Windows can't `poll` an
+    /// anonymous pipe, so the loop waits on this semaphore for either input or a wakeup.
+    private final class StdioInbox: @unchecked Sendable {
+        private let lock = NSLock()
+        private let semaphore = DispatchSemaphore(value: 0)
+        private var chunks: [Data] = []
+        private var reachedEOF = false
+
+        func wake() { semaphore.signal() }
+
+        func push(_ chunk: Data?) {
+            lock.lock()
+            if let chunk { chunks.append(chunk) } else { reachedEOF = true }
+            lock.unlock()
+            semaphore.signal()
+        }
+
+        func wait() -> (data: Data, eof: Bool) {
+            semaphore.wait()
+            lock.lock()
+            defer { lock.unlock() }
+            let data = chunks.reduce(into: Data()) { $0.append($1) }
+            chunks.removeAll()
+            return (data, reachedEOF)
+        }
+    }
+
+    public func runStdioLoop(inputFD: Int32 = 0, outputFD: Int32 = 1) {
+        let inbox = StdioInbox()
+
+        writeLock.lock()
+        self.outputFD = outputFD
+        isRunningStdio = true
+        writeLock.unlock()
+
+        taskLock.lock()
+        self.inbox = inbox
+        let preStartGraceDelay = triggerExitOrComputeGraceLocked()
+        taskLock.unlock()
+        if let preStartGraceDelay {
+            scheduleGraceWakeup(after: preStartGraceDelay)
+        }
+
+        defer {
+            taskLock.lock()
+            self.inbox = nil
+            graceWakeupWorkItem?.cancel()
+            graceWakeupWorkItem = nil
+            taskLock.unlock()
+
+            writeLock.lock()
+            isRunningStdio = false
+            self.outputFD = Self.standardOutputFD
+            writeLock.unlock()
+        }
+
+        let reader = Thread {
+            var buffer = [UInt8](repeating: 0, count: 64 * 1024)
+            while true {
+                let n = Int(_read(inputFD, &buffer, UInt32(buffer.count)))
+                if n < 0 && errno == EINTR { continue }
+                guard n > 0 else { break }
+                inbox.push(Data(buffer[0..<n]))
+            }
+            inbox.push(nil)
+        }
+        reader.start()
+
+        var lineBuffer = Data()
+        while !canExitNow() {
+            let (data, eof) = inbox.wait()
+            lineBuffer.append(data)
+            while let newlineIndex = lineBuffer.firstIndex(of: 0x0A) {
+                let line = String(decoding: lineBuffer[..<newlineIndex], as: UTF8.self)
+                lineBuffer.removeSubrange(...newlineIndex)
+                dispatchStdioLine(line)
+            }
+            if eof {
+                if !lineBuffer.isEmpty {
+                    dispatchStdioLine(String(decoding: lineBuffer, as: UTF8.self))
+                }
+                break
+            }
+        }
+    }
+    #else
     public func runStdioLoop(inputFD: Int32 = STDIN_FILENO, outputFD: Int32 = STDOUT_FILENO) {
         var wakeupPipe: [Int32] = [-1, -1]
         let hasWakeupPipe = (pipe(&wakeupPipe) == 0)
@@ -250,6 +354,8 @@ public final class MCPServer: @unchecked Sendable {
         }
     }
 
+    #endif
+
     private func dispatchStdioLine(_ line: String) {
         let trimmed = line.trimmingCharacters(in: .whitespacesAndNewlines)
         if trimmed.isEmpty { return }
@@ -302,7 +408,7 @@ public final class MCPServer: @unchecked Sendable {
     private func triggerExitOrComputeGraceLocked(now: Date = Date()) -> TimeInterval? {
         guard exitRequested else { return nil }
         if canExitNowLocked(now: now) {
-            Self.signalWakeupPipe(wakeupWriteFD)
+            wakeStdioLoopLocked()
             return nil
         }
         guard inFlightRequests == 0 else { return nil }
@@ -321,7 +427,7 @@ public final class MCPServer: @unchecked Sendable {
 
     private func scheduleGraceWakeup(after delay: TimeInterval) {
         taskLock.lock()
-        guard exitRequested, wakeupWriteFD >= 0 else {
+        guard exitRequested, canWakeLoop else {
             taskLock.unlock()
             return
         }
@@ -353,10 +459,14 @@ public final class MCPServer: @unchecked Sendable {
         }
     }
 
-    private static func signalWakeupPipe(_ fd: Int32) {
-        guard fd >= 0 else { return }
+    private func wakeStdioLoopLocked() {
+        #if os(Windows)
+        inbox?.wake()
+        #else
+        guard wakeupWriteFD >= 0 else { return }
         var byte: UInt8 = 1
-        _ = Darwin.write(fd, &byte, 1)
+        _ = Darwin.write(wakeupWriteFD, &byte, 1)
+        #endif
     }
 
     private func shouldDispatchConcurrently(_ line: String) -> Bool {
@@ -449,7 +559,7 @@ public final class MCPServer: @unchecked Sendable {
             [
                 "name": "open_diff",
                 "title": "Open diff in μdiff",
-                "description": "Open a native macOS side-by-side diff window in μdiff for a local or remote git repository (working tree, commit, or commit range), or a GitHub pull request (showing each PR commit individually via gh CLI credentials). Returns immediately unless wait_for_review is true.",
+                "description": "Open a native side-by-side diff window in μdiff for a local or remote git repository (working tree, commit, or commit range), or a GitHub pull request (showing each PR commit individually via gh CLI credentials). Returns immediately unless wait_for_review is true.",
                 "annotations": [
                     "title": "Open diff in μdiff",
                     "readOnlyHint": true
@@ -490,7 +600,7 @@ public final class MCPServer: @unchecked Sendable {
             [
                 "name": "open_patch",
                 "title": "Open patch in μdiff",
-                "description": "Open a .diff or .patch file (or raw unified diff text) in the native macOS μdiff viewer.",
+                "description": "Open a .diff or .patch file (or raw unified diff text) in the native μdiff viewer.",
                 "annotations": [
                     "title": "Open patch in μdiff",
                     "readOnlyHint": true
@@ -1125,10 +1235,7 @@ public final class MCPServer: @unchecked Sendable {
     }
 
     private func resolveLocalPath(_ path: String) -> String {
-        let expanded = (path as NSString).expandingTildeInPath
-        if expanded.hasPrefix("/") { return expanded }
-        let cwd = FileManager.default.currentDirectoryPath
-        return URL(fileURLWithPath: cwd).appendingPathComponent(expanded).standardizedFileURL.path
+        UDiffPlatform.resolvePath(path, relativeTo: FileManager.default.currentDirectoryPath)
     }
 
     private func encodeToolError(id: Any?, message: String) -> String {

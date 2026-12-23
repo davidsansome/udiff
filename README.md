@@ -1,6 +1,6 @@
 # μdiff
 
-A lightweight, native macOS side-by-side diff viewer built with Swift, AppKit/SwiftUI, and Tree-sitter — designed for both human developers and AI coding agents (Antigravity & Claude Code).
+A lightweight, native side-by-side diff viewer for macOS (AppKit/SwiftUI) and Windows 11 (Qt), built on a shared Swift and Tree-sitter engine — designed for both human developers and AI coding agents (Antigravity & Claude Code).
 
 ## Features
 
@@ -10,9 +10,9 @@ A lightweight, native macOS side-by-side diff viewer built with Swift, AppKit/Sw
 - **Hover word highlighting**: Mouse over any word to highlight all matching occurrences across both panes.
 - **Collapsible unchanged sections**: Configurable context lines (default `6`), with `+10` and AST-aware `+block` buttons on each side and `+all` in the center.
 - **Inline review comments**: Hover any line's gutter to add inline review comments, copy as Markdown, or submit directly back to a waiting CLI/MCP agent.
-- **Agent-ready**: Single native binary serving as macOS GUI app (`μdiff.app`), non-blocking CLI (`μdiff` / `µdiff` / `udiff`), stdio MCP server (`μdiff --mcp`), and Antigravity / Claude Code skill (`skills/udiff/SKILL.md`).
+- **Agent-ready**: Native GUI app, non-blocking CLI (`μdiff` / `µdiff` / `udiff`), stdio MCP server (`μdiff --mcp`), and Antigravity / Claude Code skill (`skills/udiff/SKILL.md`).
 
-## Build & Install
+## Build & Install (macOS)
 
 ```bash
 # Build dist/μdiff.app (release)
@@ -25,9 +25,37 @@ A lightweight, native macOS side-by-side diff viewer built with Swift, AppKit/Sw
 ./scripts/build-app.sh --install
 ```
 
+## Build & Install (Windows 11, x64)
+
+You need:
+
+- Swift 6.4 or later: `winget install Swift.Toolchain` (it also needs the Visual Studio C++ build tools)
+- [Qt](https://www.qt.io/download-qt-installer) 6.8 or later with the **MinGW 64-bit** kit, plus the matching MinGW, CMake, and Ninja tools
+- Git, and the [GitHub CLI](https://cli.github.com) for pull requests
+
+```powershell
+# Build dist\udiff and dist\udiff-<version>-windows-x64.zip
+.\scripts\build-windows.ps1
+
+# Also install for the current user: %LOCALAPPDATA%\Programs\udiff, PATH,
+# a Start menu shortcut, "Open with" for .diff/.patch, and the agent skill
+.\scripts\build-windows.ps1 -Install
+```
+
+To install on another PC, unzip the download and run `Install.cmd`. It needs no administrator rights or other software. The build isn't code-signed, so Windows may show a SmartScreen warning. Uninstall from **Settings > Apps**.
+
+Differences from macOS:
+
+- The main command is `udiff`. `μdiff` also works in a terminal, but use `udiff.exe` in agent configs.
+- Shortcuts use Ctrl: `Ctrl+O` open, `Ctrl+F` find, `F3` next match, `Ctrl+Enter` save comment.
+- HEIC, AVIF, and other less common image formats only appear if Windows has a codec for them.
+- Windows sometimes won't let μdiff take focus. If so, its taskbar button flashes instead.
+
+The window lives in `windows/` (Qt, C++) and talks to the Swift engine in `UDiffBridge.dll` through the C interface in `windows/udiff_bridge.h`.
+
 ## CLI Usage
 
-`μdiff` (U+03BC), `µdiff` (U+00B5, macOS `Option+M`), and `udiff` (ASCII fallback) are all installed as symlinks to the same binary:
+`μdiff` (U+03BC), `µdiff` (U+00B5, macOS `Option+M`), and `udiff` (ASCII fallback) are all installed as symlinks to the same binary on macOS (on Windows, use `udiff`):
 
 ```bash
 μdiff                                   # Working tree (or HEAD) of current repo
@@ -45,6 +73,8 @@ git diff --staged | μdiff - --title "Staged"
 ```
 
 ## MCP Server Configuration
+
+On Windows, use `"command": "C:\\Users\\<you>\\AppData\\Local\\Programs\\udiff\\udiff.exe"` in the examples below.
 
 Add μdiff as a stdio MCP server in Antigravity or Claude Code (keeping the `mcpServers` key ASCII as `"udiff"` for tool-name compatibility).
 
@@ -90,5 +120,5 @@ Set `"timeoutSeconds": -1`, `"eager": true`, and `"background": "always"` on `re
 - `open_diff(repo, rev, pr, title, context_lines, wait_for_review)`
 - `open_patch(path, diff_text, title, context_lines, wait_for_review)`
 - `review_diff(repo, rev, pr, patch_path, title)` — opens the diff and waits for **Submit Review** (supports MCP Tasks and background execution).
-- `get_review(id)` — fetches a previously submitted review from persistent local storage (`~/Library/Application Support/udiff/reviews/`).
+- `get_review(id)` — fetches a previously submitted review from persistent local storage (`~/Library/Application Support/udiff/reviews/`, or `%LOCALAPPDATA%\udiff\reviews\` on Windows).
 - `get_latest_review(repo, limit)` — fetches the most recent submitted review (or lists recent reviews when `limit > 1`), useful if Antigravity or Claude Code restarts mid-review.

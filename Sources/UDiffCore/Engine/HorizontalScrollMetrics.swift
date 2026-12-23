@@ -1,4 +1,6 @@
+#if canImport(CoreGraphics)
 import CoreGraphics
+#endif
 import Foundation
 
 /// Pure geometry and clamping helpers for synchronized dual-pane horizontal scrolling.

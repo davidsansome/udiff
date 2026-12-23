@@ -1,5 +1,7 @@
 import Foundation
-import CryptoKit
+#if canImport(FoundationNetworking)
+import FoundationNetworking
+#endif
 
 public enum DiffLoadError: LocalizedError, Sendable {
     case gitFailed(command: String, stderr: String)
@@ -36,6 +38,14 @@ public enum DiffLoader {
 
     /// Resolves the actual `git` binary directly to bypass macOS's `/usr/bin/git` xcrun shim (~85ms/spawn → ~4ms/spawn).
     private static let gitExecutableURL: URL = {
+        #if os(Windows)
+        var candidates = UDiffPlatform.pathCandidates(for: "git")
+        for root in ["ProgramFiles", "ProgramW6432", "LOCALAPPDATA"] {
+            guard let base = UDiffPlatform.environmentValue(root) else { continue }
+            let prefix = root == "LOCALAPPDATA" ? "\\Programs" : ""
+            candidates.append("\(base)\(prefix)\\Git\\cmd\\git.exe")
+        }
+        #else
         let candidates = [
             "/opt/homebrew/bin/git",
             "/usr/local/bin/git",
@@ -43,10 +53,15 @@ public enum DiffLoader {
             "/Library/Developer/CommandLineTools/usr/bin/git",
             "/usr/bin/git"
         ]
+        #endif
         for path in candidates where FileManager.default.isExecutableFile(atPath: path) {
             return URL(fileURLWithPath: path)
         }
+        #if os(Windows)
+        return URL(fileURLWithPath: "C:\\Program Files\\Git\\cmd\\git.exe")
+        #else
         return URL(fileURLWithPath: "/usr/bin/git")
+        #endif
     }()
 
     /// Cached isolated git environment so we don't re-filter ProcessInfo.environment on every git call.
@@ -436,7 +451,7 @@ public enum DiffLoader {
             .appendingPathComponent("udiff/repos", isDirectory: true)
         try FileManager.default.createDirectory(at: cacheBase, withIntermediateDirectories: true)
 
-        let digest = SHA256.hash(data: Data(cloneURL.utf8))
+        let digest = UDiffPlatform.sha256(Data(cloneURL.utf8))
         let repoHash = digest.prefix(8).map { String(format: "%02x", $0) }.joined()
         let bareDir = cacheBase.appendingPathComponent("\(repoHash).git", isDirectory: true)
         return (cacheBase, bareDir)

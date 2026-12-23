@@ -1,5 +1,7 @@
 import Foundation
+#if canImport(Darwin)
 import Darwin
+#endif
 
 public struct IPCRequest: Codable, Sendable {
     public let id: String
@@ -79,6 +81,7 @@ public enum IPCError: LocalizedError, Sendable {
     }
 }
 
+#if canImport(Darwin)
 private func configureNoSigPipe(fd: Int32) {
     var one: Int32 = 1
     _ = setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &one, socklen_t(MemoryLayout<Int32>.size))
@@ -370,7 +373,9 @@ public final class IPCServer: @unchecked Sendable {
     }
 }
 
-private final class LockedBool: @unchecked Sendable {
+#endif
+
+final class LockedBool: @unchecked Sendable {
     private var value = false
     private let lock = NSLock()
     func tryMarkTrue() -> Bool {

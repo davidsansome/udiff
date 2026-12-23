@@ -153,8 +153,14 @@ public enum GitHubPRLoader {
             configDir = URL(fileURLWithPath: (xdg as NSString).expandingTildeInPath, isDirectory: true)
                 .appendingPathComponent("gh", isDirectory: true)
         } else {
+            #if os(Windows)
+            guard let appData = UDiffPlatform.environmentValue("AppData") else { return nil }
+            configDir = URL(fileURLWithPath: appData, isDirectory: true)
+                .appendingPathComponent("GitHub CLI", isDirectory: true)
+            #else
             configDir = FileManager.default.homeDirectoryForCurrentUser
                 .appendingPathComponent(".config/gh", isDirectory: true)
+            #endif
         }
         let hostsFile = configDir.appendingPathComponent("hosts.yml")
         guard let data = try? Data(contentsOf: hostsFile) else { return nil }
@@ -656,17 +662,18 @@ public enum GitHubPRLoader {
     }
 
     private static func resolveGHExecutableUncached() -> URL? {
-        var candidates: [String] = []
-        if let pathEnv = ProcessInfo.processInfo.environment["PATH"] {
-            for dir in pathEnv.split(separator: ":") {
-                candidates.append(String(dir) + "/gh")
-            }
+        var candidates = UDiffPlatform.pathCandidates(for: "gh")
+        #if os(Windows)
+        if let programFiles = UDiffPlatform.environmentValue("ProgramFiles") {
+            candidates.append("\(programFiles)\\GitHub CLI\\gh.exe")
         }
+        #else
         candidates.append(contentsOf: [
             "/opt/homebrew/bin/gh",
             "/usr/local/bin/gh",
             "/usr/bin/gh"
         ])
+        #endif
         for path in candidates where FileManager.default.isExecutableFile(atPath: path) {
             return URL(fileURLWithPath: path)
         }
@@ -675,8 +682,13 @@ public enum GitHubPRLoader {
 
     private static func requireGHExecutable() throws -> URL {
         guard let url = resolveGHExecutable() else {
+            #if os(Windows)
+            let installHint = "winget install GitHub.cli"
+            #else
+            let installHint = "brew install gh"
+            #endif
             throw DiffLoadError.ghFailed(
-                "GitHub CLI (`gh`) not found. Install it (e.g. `brew install gh`) and authenticate with `gh auth login`."
+                "GitHub CLI (`gh`) not found. Install it (e.g. `\(installHint)`) and authenticate with `gh auth login`."
             )
         }
         return url

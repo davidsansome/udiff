@@ -1,7 +1,10 @@
-import CoreGraphics
-import CryptoKit
 import Foundation
+#if canImport(ImageIO)
+import CoreGraphics
 import ImageIO
+#elseif os(Windows)
+import CWinImage
+#endif
 
 public struct ImagePixelSize: Hashable, Codable, Sendable {
     public let width: Int
@@ -65,7 +68,12 @@ public struct ImageDiffData: Sendable {
 }
 
 public struct PixelDiffResult: @unchecked Sendable {
+    #if canImport(ImageIO)
     public let image: CGImage
+    #else
+    /// Top-down premultiplied RGBA, `width * height * 4` bytes.
+    public let pixels: [UInt8]
+    #endif
     public let width: Int
     public let height: Int
     public let changedPixelCount: Int
@@ -88,8 +96,7 @@ public enum ImageDiffEngine {
     public static let maxPixelDiffPixels: Int = 24_000_000
 
     public static func sha256Hex(of data: Data) -> String {
-        let digest = SHA256.hash(data: data)
-        return digest.map { String(format: "%02x", $0) }.joined()
+        UDiffPlatform.sha256(data).map { String(format: "%02x", $0) }.joined()
     }
 
     public static let supportedExtensions: Set<String> = [
@@ -122,6 +129,7 @@ public enum ImageDiffEngine {
         }
     }
 
+    #if canImport(ImageIO)
     /// Reads image dimensions from metadata without decoding full pixel buffers.
     public static func pixelSize(of data: Data) -> ImagePixelSize? {
         guard !data.isEmpty,
@@ -141,6 +149,8 @@ public enum ImageDiffEngine {
         return ImagePixelSize(width: rawWidth, height: rawHeight)
     }
 
+    #endif
+
     /// Checks that an image's declared pixel dimensions are within `maxPixelDiffPixels` without decoding pixels.
     public static func isWithinPixelLimit(_ size: ImagePixelSize) -> Bool {
         guard size.width > 0, size.height > 0 else { return false }
@@ -148,6 +158,7 @@ public enum ImageDiffEngine {
         return !overflow && pixels <= maxPixelDiffPixels
     }
 
+    #if canImport(ImageIO)
     /// Decodes an image from raw bytes and normalizes EXIF orientation so the returned `CGImage` is upright.
     /// Rejects images whose declared pixel count exceeds `maxPixelDiffPixels` before allocating pixel buffers.
     public static func decodeCGImage(from data: Data) -> CGImage? {
@@ -226,50 +237,7 @@ public enum ImageDiffEngine {
             )
         }
 
-        var diffPixels = [UInt8](repeating: 0, count: byteCount)
-        var changedCount = 0
-
-        oldPixels.withUnsafeBytes { oldRaw in
-            newPixels.withUnsafeBytes { newRaw in
-                diffPixels.withUnsafeMutableBytes { diffRaw in
-                    let oldU32 = oldRaw.bindMemory(to: UInt32.self)
-                    let newU32 = newRaw.bindMemory(to: UInt32.self)
-                    let diffU32 = diffRaw.bindMemory(to: UInt32.self)
-                    let oldU8 = oldRaw.bindMemory(to: UInt8.self)
-                    let newU8 = newRaw.bindMemory(to: UInt8.self)
-                    let diffU8 = diffRaw.bindMemory(to: UInt8.self)
-
-                    for i in 0..<pixelCount {
-                        if oldU32[i] == newU32[i] {
-                            continue
-                        }
-                        let base = i * 4
-                        let a1 = oldU8[base + 3]
-                        let a2 = newU8[base + 3]
-                        // Both fully transparent => visually identical
-                        if a1 == 0 && a2 == 0 {
-                            continue
-                        }
-
-                        changedCount += 1
-                        if a2 > 0 {
-                            diffU32[i] = newU32[i]
-                        } else {
-                            // Pixel was erased/removed (present in old, transparent in new):
-                            // tint red while preserving premultiplied alpha invariant (rgb <= a).
-                            let r1 = Int(oldU8[base])
-                            let g1 = Int(oldU8[base + 1])
-                            let b1 = Int(oldU8[base + 2])
-                            let alpha = Int(a1)
-                            diffU8[base] = UInt8(min(alpha, r1 / 3 + (alpha * 2) / 3))
-                            diffU8[base + 1] = UInt8(g1 / 3)
-                            diffU8[base + 2] = UInt8(b1 / 3)
-                            diffU8[base + 3] = a1
-                        }
-                    }
-                }
-            }
-        }
+        var (diffPixels, changedCount) = diffRGBA(old: oldPixels, new: newPixels, pixelCount: pixelCount)
 
         let diffImage: CGImage? = diffPixels.withUnsafeMutableBytes { rawBuf in
             guard let ctx = CGContext(
@@ -373,5 +341,125 @@ public enum ImageDiffEngine {
         ctx.concatenate(transform)
         ctx.draw(image, in: CGRect(x: 0, y: 0, width: w, height: h))
         return ctx.makeImage()
+    }
+    #elseif os(Windows)
+    /// A decoded image as top-down premultiplied RGBA.
+    public struct DecodedImage: Sendable {
+        public let width: Int
+        public let height: Int
+        public let pixels: [UInt8]
+    }
+
+    /// Reads upright image dimensions from metadata without decoding full pixel buffers.
+    public static func pixelSize(of data: Data) -> ImagePixelSize? {
+        var width: UInt32 = 0
+        var height: UInt32 = 0
+        let ok = data.withUnsafeBytes {
+            udiff_wic_size($0.bindMemory(to: UInt8.self).baseAddress, $0.count, &width, &height)
+        }
+        guard ok != 0 else { return nil }
+        return ImagePixelSize(width: Int(width), height: Int(height))
+    }
+
+    /// Decodes an upright image, rejecting anything larger than `maxPixelDiffPixels` before allocating.
+    public static func decodeImage(from data: Data) -> DecodedImage? {
+        guard let size = pixelSize(of: data), isWithinPixelLimit(size) else { return nil }
+        var pixels = [UInt8](repeating: 0, count: size.width * size.height * 4)
+        let ok = data.withUnsafeBytes {
+            udiff_wic_decode($0.bindMemory(to: UInt8.self).baseAddress, $0.count, &pixels, pixels.count)
+        }
+        return ok != 0 ? DecodedImage(width: size.width, height: size.height, pixels: pixels) : nil
+    }
+
+    /// Computes a pixel-diff image containing ONLY pixels that differ between `oldData` and `newData`.
+    public static func computePixelDiff(oldData: Data?, newData: Data?) -> PixelDiffResult? {
+        let old = oldData.flatMap(decodeImage(from:))
+        let new = newData.flatMap(decodeImage(from:))
+        // An image that exists but can't be decoded must not be reported as fully added or removed.
+        if (oldData != nil && old == nil) || (newData != nil && new == nil) { return nil }
+        let width = max(old?.width ?? 0, new?.width ?? 0)
+        let height = max(old?.height ?? 0, new?.height ?? 0)
+        guard isWithinPixelLimit(ImagePixelSize(width: width, height: height)) else { return nil }
+
+        let (pixels, changed) = diffRGBA(
+            old: padded(old, width: width, height: height),
+            new: padded(new, width: width, height: height),
+            pixelCount: width * height
+        )
+        return PixelDiffResult(
+            pixels: pixels,
+            width: width,
+            height: height,
+            changedPixelCount: changed,
+            totalPixelCount: width * height
+        )
+    }
+
+    /// Places an image at the top-left of a transparent canvas.
+    private static func padded(_ image: DecodedImage?, width: Int, height: Int) -> [UInt8] {
+        guard let image else { return [UInt8](repeating: 0, count: width * height * 4) }
+        if image.width == width && image.height == height { return image.pixels }
+        var out = [UInt8](repeating: 0, count: width * height * 4)
+        let rowBytes = image.width * 4
+        for y in 0..<image.height {
+            let src = y * rowBytes
+            let dst = y * width * 4
+            out.replaceSubrange(dst..<(dst + rowBytes), with: image.pixels[src..<(src + rowBytes)])
+        }
+        return out
+    }
+    #endif
+
+    /// Diffs two premultiplied RGBA canvases of the same size.
+    private static func diffRGBA(
+        old oldPixels: [UInt8],
+        new newPixels: [UInt8],
+        pixelCount: Int
+    ) -> (pixels: [UInt8], changedCount: Int) {
+        var diffPixels = [UInt8](repeating: 0, count: pixelCount * 4)
+        var changedCount = 0
+
+        oldPixels.withUnsafeBytes { oldRaw in
+            newPixels.withUnsafeBytes { newRaw in
+                diffPixels.withUnsafeMutableBytes { diffRaw in
+                    let oldU32 = oldRaw.bindMemory(to: UInt32.self)
+                    let newU32 = newRaw.bindMemory(to: UInt32.self)
+                    let diffU32 = diffRaw.bindMemory(to: UInt32.self)
+                    let oldU8 = oldRaw.bindMemory(to: UInt8.self)
+                    let newU8 = newRaw.bindMemory(to: UInt8.self)
+                    let diffU8 = diffRaw.bindMemory(to: UInt8.self)
+
+                    for i in 0..<pixelCount {
+                        if oldU32[i] == newU32[i] {
+                            continue
+                        }
+                        let base = i * 4
+                        let a1 = oldU8[base + 3]
+                        let a2 = newU8[base + 3]
+                        // Both fully transparent => visually identical
+                        if a1 == 0 && a2 == 0 {
+                            continue
+                        }
+
+                        changedCount += 1
+                        if a2 > 0 {
+                            diffU32[i] = newU32[i]
+                        } else {
+                            // Pixel was erased/removed (present in old, transparent in new):
+                            // tint red while preserving premultiplied alpha invariant (rgb <= a).
+                            let r1 = Int(oldU8[base])
+                            let g1 = Int(oldU8[base + 1])
+                            let b1 = Int(oldU8[base + 2])
+                            let alpha = Int(a1)
+                            diffU8[base] = UInt8(min(alpha, r1 / 3 + (alpha * 2) / 3))
+                            diffU8[base + 1] = UInt8(g1 / 3)
+                            diffU8[base + 2] = UInt8(b1 / 3)
+                            diffU8[base + 3] = a1
+                        }
+                    }
+                }
+            }
+        }
+        return (diffPixels, changedCount)
     }
 }

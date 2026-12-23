@@ -1,7 +1,9 @@
-import CoreGraphics
 import Foundation
+#if canImport(ImageIO)
+import CoreGraphics
 import ImageIO
 import UniformTypeIdentifiers
+#endif
 import XCTest
 @testable import UDiffCore
 
@@ -13,6 +15,7 @@ final class ImageDiffTests: XCTestCase {
         case destinationCreationFailed
     }
 
+    #if canImport(ImageIO)
     private func makePNG(
         width: Int,
         height: Int,
@@ -97,6 +100,55 @@ final class ImageDiffTests: XCTestCase {
         return bytes
     }
 
+    private func diffRGBA(_ result: PixelDiffResult) -> [UInt8] { readRGBA(from: result.image) }
+
+    private func decode(_ data: Data) -> (width: Int, height: Int, rgba: [UInt8])? {
+        ImageDiffEngine.decodeCGImage(from: data).map { ($0.width, $0.height, readRGBA(from: $0)) }
+    }
+    #else
+    /// Writes an uncompressed RGBA TIFF. The name is shared with the Apple helper; decoding goes by
+    /// content rather than extension, so the container doesn't matter to these tests.
+    private func makePNG(
+        width: Int,
+        height: Int,
+        orientation: UInt32? = nil,
+        pixel: (_ x: Int, _ y: Int) -> (r: UInt8, g: UInt8, b: UInt8, a: UInt8)
+    ) throws -> Data {
+        func le16(_ v: Int) -> [UInt8] { [UInt8(v & 0xFF), UInt8(v >> 8 & 0xFF)] }
+        func le32(_ v: Int) -> [UInt8] { le16(v & 0xFFFF) + le16(v >> 16) }
+        let byteCount = width * height * 4
+        let entryCount = 12
+        let bitsOffset = 8 + 2 + entryCount * 12 + 4
+        let pixelOffset = bitsOffset + 8
+        func short(_ tag: Int, _ v: Int) -> [UInt8] { le16(tag) + le16(3) + le32(1) + le16(v) + [0, 0] }
+        func long(_ tag: Int, _ v: Int) -> [UInt8] { le16(tag) + le16(4) + le32(1) + le32(v) }
+
+        var out: [UInt8] = [0x49, 0x49, 42, 0] + le32(8) + le16(entryCount)
+        out += long(256, width) + long(257, height)
+        out += le16(258) + le16(3) + le32(4) + le32(bitsOffset) // BitsPerSample: 8,8,8,8
+        out += short(259, 1) + short(262, 2) // uncompressed RGB
+        out += long(273, pixelOffset)
+        out += short(274, Int(orientation ?? 1)) + short(277, 4)
+        out += long(278, height) + long(279, byteCount)
+        out += short(284, 1) + short(338, 2) // interleaved, straight alpha
+        out += le32(0)
+        for _ in 0..<4 { out += le16(8) }
+        for y in 0..<height {
+            for x in 0..<width {
+                let (r, g, b, a) = pixel(x, y)
+                out += [r, g, b, a]
+            }
+        }
+        return Data(out)
+    }
+
+    private func diffRGBA(_ result: PixelDiffResult) -> [UInt8] { result.pixels }
+
+    private func decode(_ data: Data) -> (width: Int, height: Int, rgba: [UInt8])? {
+        ImageDiffEngine.decodeImage(from: data).map { ($0.width, $0.height, $0.pixels) }
+    }
+    #endif
+
     // MARK: - Path Detection & Metadata
 
     func testImagePathDetectionAndFormatDisplayNames() {
@@ -137,7 +189,7 @@ final class ImageDiffTests: XCTestCase {
         XCTAssertEqual(result.totalPixelCount, 64)
         XCTAssertEqual(result.changedPercentage, 0, accuracy: 0.0001)
 
-        let rgba = readRGBA(from: result.image)
+        let rgba = diffRGBA(result)
         XCTAssertTrue(rgba.allSatisfy { $0 == 0 }, "Identical images must yield all-transparent diff pixels")
     }
 
@@ -159,7 +211,7 @@ final class ImageDiffTests: XCTestCase {
         XCTAssertEqual(result.changedPixelCount, 2)
         XCTAssertEqual(result.totalPixelCount, 16)
 
-        let rgba = readRGBA(from: result.image)
+        let rgba = diffRGBA(result)
         // Unchanged pixel (0,0) -> transparent
         XCTAssertEqual(rgba[0], 0)
         XCTAssertEqual(rgba[1], 0)
@@ -195,7 +247,7 @@ final class ImageDiffTests: XCTestCase {
         XCTAssertEqual(result.totalPixelCount, 30)
         XCTAssertEqual(result.changedPixelCount, 30 - 16)
 
-        let rgba = readRGBA(from: result.image)
+        let rgba = diffRGBA(result)
         // Top-left (0,0) is unchanged -> transparent
         XCTAssertEqual(rgba[3], 0)
         // Added pixel at (5,0) -> green
@@ -308,7 +360,7 @@ final class ImageDiffTests: XCTestCase {
         XCTAssertEqual(wtBin.status, .binary)
     }
 
-    func testDecodeCGImageNormalizesAllExifOrientations() throws {
+    func testDecodeNormalizesAllExifOrientations() throws {
         // Construct a 3x2 raw image with distinct corner colors:
         // Raw top-left (0,0) = Red, top-right (2,0) = Green,
         // bottom-left (0,1) = Blue, bottom-right (2,1) = Yellow
@@ -339,11 +391,11 @@ final class ImageDiffTests: XCTestCase {
             let size = try XCTUnwrap(ImageDiffEngine.pixelSize(of: data))
             XCTAssertEqual(size, ImagePixelSize(width: expectedW, height: expectedH), "orientation \(orientation)")
 
-            let decoded = try XCTUnwrap(ImageDiffEngine.decodeCGImage(from: data))
+            let decoded = try XCTUnwrap(decode(data))
             XCTAssertEqual(decoded.width, expectedW, "orientation \(orientation) width")
             XCTAssertEqual(decoded.height, expectedH, "orientation \(orientation) height")
 
-            let rgba = readRGBA(from: decoded)
+            let rgba = decoded.rgba
             // Top-left pixel (0, 0) in bitmap buffer
             XCTAssertEqual(rgba[0], expectedTL.0, "orientation \(orientation) TL.r")
             XCTAssertEqual(rgba[1], expectedTL.1, "orientation \(orientation) TL.g")

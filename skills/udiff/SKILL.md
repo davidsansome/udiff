@@ -1,15 +1,15 @@
 ---
 name: udiff
-description: Open a lightweight native macOS side-by-side diff viewer (`μdiff`, CLI `udiff`) to visually inspect git commits, commit ranges, remote repos, or `.diff`/`.patch` files, and optionally collect inline review comments from the user.
+description: Open a lightweight native side-by-side diff viewer (`μdiff`, CLI `udiff`) to visually inspect git commits, commit ranges, remote repos, or `.diff`/`.patch` files, and optionally collect inline review comments from the user.
 ---
 
-# μdiff — Native macOS Diff Viewer Skill
+# μdiff — Native Diff Viewer Skill
 
 Use μdiff (invoke via `udiff`; `μdiff` and `µdiff` are also installed as CLI aliases) whenever the user wants to visually inspect a diff, review a commit or branch range, open a `.diff`/`.patch` file, or leave inline code review comments.
 
 ## Quick Commands (CLI)
 
-`udiff` is non-blocking by default (returns immediately after opening the native macOS window):
+`udiff` is non-blocking by default (returns immediately after opening the native window):
 
 - **Current repo working tree (or HEAD if clean):**
   ```bash

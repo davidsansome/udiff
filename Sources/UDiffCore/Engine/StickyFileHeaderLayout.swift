@@ -1,4 +1,6 @@
+#if canImport(CoreGraphics)
 import CoreGraphics
+#endif
 import Foundation
 
 /// Vertical bounds of a file card within the flattened diff table (flipped coordinates: Y increases downward).
