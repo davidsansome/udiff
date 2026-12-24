@@ -107,8 +107,10 @@ public final class BinaryChangeMonitor: @unchecked Sendable {
     }
 
     public func start() {
+        // Taken now, not on the queue: a change made before a busy system got round to it would be missed.
+        let identity = Self.statIdentity(at: path)
         queue.async { [weak self] in
-            self?.startLocked()
+            self?.startLocked(identity: identity)
         }
     }
 
@@ -118,9 +120,9 @@ public final class BinaryChangeMonitor: @unchecked Sendable {
         }
     }
 
-    private func startLocked() {
+    private func startLocked(identity: FileIdentity?) {
         guard !isStopped, !hasFired else { return }
-        guard let identity = Self.statIdentity(at: path) else {
+        guard let identity else {
             // Binary is already missing at startup; treat as changed so caller can exit when idle.
             handleChangeDetectedLocked()
             return

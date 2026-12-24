@@ -981,9 +981,14 @@ public enum DiffLoader {
         }
 
         if fileType == .typeSymbolicLink {
-            guard let target = try? FileManager.default.destinationOfSymbolicLink(atPath: fullURL.path) else {
+            guard let rawTarget = try? FileManager.default.destinationOfSymbolicLink(atPath: fullURL.path) else {
                 return (nil, nil, nil)
             }
+            #if os(Windows)
+            let target = rawTarget.replacingOccurrences(of: "\\", with: "/") // as git stores it
+            #else
+            let target = rawTarget
+            #endif
             let lines = [target]
             let hunk = ParsedHunk(
                 oldStart: 0,

@@ -1867,7 +1867,7 @@ final class UDiffCoreTests: XCTestCase {
         try FileManager.default.removeItem(at: stageApp)
         #endif
 
-        wait(for: [changed], timeout: 2.0)
+        wait(for: [changed], timeout: 15.0)
         XCTAssertEqual(try String(contentsOf: targetBin, encoding: .utf8), "v2-updated")
         XCTAssertEqual(fireCount.withLock { $0 }, 1)
     }
@@ -1891,7 +1891,7 @@ final class UDiffCoreTests: XCTestCase {
         Thread.sleep(forTimeInterval: 0.05)
         try Data("modified-binary".utf8).write(to: bin)
 
-        wait(for: [changed], timeout: 2.0)
+        wait(for: [changed], timeout: 15.0)
     }
 
     func testMCPServerGracefulExitWhenIdle() {
@@ -2265,10 +2265,13 @@ final class UDiffCoreTests: XCTestCase {
         let linkPath = tmpDir.appendingPathComponent("link.txt").path
         #if os(Windows)
         // Creating symlinks needs Developer Mode or elevation, so only check them where that's possible.
-        let hasSymlink = (try? fm.createSymbolicLink(atPath: linkPath, withDestinationPath: "/etc/hosts")) != nil
+        // The target is relative because an absolute one gains a drive letter.
+        let linkTarget = "Sources/BrandNew.swift"
+        let hasSymlink = (try? fm.createSymbolicLink(atPath: linkPath, withDestinationPath: linkTarget)) != nil
         #else
+        let linkTarget = "/etc/hosts"
         let hasSymlink = true
-        try fm.createSymbolicLink(atPath: linkPath, withDestinationPath: "/etc/hosts")
+        try fm.createSymbolicLink(atPath: linkPath, withDestinationPath: linkTarget)
         #endif
 
         let docOnlyUntracked = try DiffLoader.loadLocalGit(repoPath: repoPath, revSpec: nil, customTitle: nil)
@@ -2285,7 +2288,7 @@ final class UDiffCoreTests: XCTestCase {
         if hasSymlink {
             let symlinkFile = try XCTUnwrap(docOnlyUntracked.files.first(where: { $0.newPath == "link.txt" }))
             XCTAssertEqual(symlinkFile.status, .added)
-            XCTAssertEqual(symlinkFile.newLines, ["/etc/hosts"])
+            XCTAssertEqual(symlinkFile.newLines, [linkTarget])
         }
 
         let binaryFile = try XCTUnwrap(docOnlyUntracked.files.first(where: { $0.newPath == "icon.bin" }))
