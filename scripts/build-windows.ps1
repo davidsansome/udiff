@@ -14,7 +14,7 @@ $ErrorActionPreference = 'Stop'
 $root = Split-Path $PSScriptRoot
 Set-Location $root
 
-function Invoke-Tool { & $args[0] $args[1..($args.Count - 1)]; if ($LASTEXITCODE) { throw "$($args[0]) failed with exit code $LASTEXITCODE" } }
+function Invoke-Tool { $tool, $rest = $args; & $tool @rest; if ($LASTEXITCODE) { throw "$tool failed with exit code $LASTEXITCODE" } }
 
 # --- Tools ---
 if (-not (Get-Command swift -ErrorAction SilentlyContinue)) {
@@ -57,7 +57,7 @@ $out = "$root\dist\udiff"
 if (Test-Path $out) { Remove-Item $out -Recurse -Force }
 New-Item -ItemType Directory -Force $out | Out-Null
 Copy-Item "$swiftBin\udiff.exe", "$swiftBin\UDiffBridge.dll", "$guiBuild\udiff-gui.exe" $out
-Invoke-Tool windeployqt --release --no-translations --no-system-d3d-compiler --no-opengl-sw --no-system-dxc-compiler --skip-plugin-types tls,networkinformation,generic "$out\udiff-gui.exe" | Out-Null
+Invoke-Tool windeployqt --release --no-translations --no-system-d3d-compiler --no-opengl-sw --no-system-dxc-compiler --skip-plugin-types 'tls,networkinformation,generic' "$out\udiff-gui.exe" | Out-Null
 
 # Swift and Visual C++ runtime DLLs: only those actually needed, found by following imports.
 $swiftExe = (Get-Command swift).Source
