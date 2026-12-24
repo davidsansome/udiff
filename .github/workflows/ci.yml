@@ -32,7 +32,7 @@ jobs:
           swift-build: 6.4.4-RELEASE
       - uses: jurplel/install-qt-action@b344308e4483fc892e0d27b3cd1b173ebdd95f06 # v4.5.0
         with:
-          version: 6.11.1
+          version: 6.10.2 # aqtinstall 3.3 cannot fetch 6.11 yet
           arch: win64_mingw
           tools: tools_mingw1310
       - name: Build, test and package
