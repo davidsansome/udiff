@@ -47,6 +47,8 @@ When the user wants to review your changes and send inline comments back to you:
 udiff --wait --format json --title "Review: <summary>"
 ```
 
+Run this as a background command and wait for it to finish: a review can outlast a foreground command timeout.
+
 μdiff will open the native window with a **Submit Review** button. Once the user adds inline comments on any lines and clicks **Submit Review**, the command exits and prints the structured comments (file path, side, line number, code snippet, and comment text) to stdout.
 
 ## MCP Server Mode
