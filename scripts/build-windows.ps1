@@ -1,6 +1,6 @@
 <#
 .SYNOPSIS
-  Builds udiff for Windows into dist\udiff and dist\udiff-<version>-windows-x64.zip.
+  Builds udiff for Windows into dist\udiff and the setup program dist\udiff-<version>-windows-x64-setup.exe.
 .EXAMPLE
   .\scripts\build-windows.ps1 -Install
 #>
@@ -32,6 +32,10 @@ if (-not $QtDir -or -not (Test-Path "$QtDir\bin\windeployqt.exe")) { throw 'Qt 6
 $qtTools = Join-Path (Split-Path (Split-Path $QtDir)) 'Tools'
 $mingw = Get-ChildItem "$qtTools\mingw*_64\bin" -Directory -ErrorAction SilentlyContinue | Select-Object -Last 1 -ExpandProperty FullName
 $env:Path = (@("$QtDir\bin", $mingw, "$qtTools\Ninja", "$qtTools\CMake_64\bin") | Where-Object { $_ }) -join ';' | ForEach-Object { "$_;$env:Path" }
+
+$makensis = (Get-Command makensis -ErrorAction SilentlyContinue).Source, "${env:ProgramFiles(x86)}\NSIS\makensis.exe" |
+    Where-Object { $_ -and (Test-Path $_) } | Select-Object -First 1
+if (-not $makensis) { throw 'NSIS not found. Install it with: winget install NSIS.NSIS' }
 
 # --- Build ---
 Write-Host "Building Swift engine and CLI ($Configuration)..."
@@ -79,12 +83,14 @@ while ($queue.Count) {
     }
 }
 
-Copy-Item 'windows\install.ps1', 'windows\Install.cmd', 'skills\udiff\SKILL.md' $out
+Copy-Item 'windows\install.ps1', 'skills\udiff\SKILL.md' $out
 $version = (Select-String 'current = "([^"]+)"' 'Sources\UDiffCore\Version.swift').Matches[0].Groups[1].Value
 Set-Content "$out\VERSION" $version -Encoding ascii
-$zip = "$root\dist\udiff-$version-windows-x64.zip"
-Remove-Item $zip -ErrorAction SilentlyContinue
-Compress-Archive $out $zip
-Write-Host ("Built {0} ({1:N0} MB)" -f $zip, ((Get-Item $zip).Length / 1MB))
+$setup = "$root\dist\udiff-$version-windows-x64-setup.exe"
+Invoke-Tool $makensis /V2 /WX "/DVERSION=$version" "/DNUMERIC_VERSION=$($version -replace '-.*').0" "/DSOURCE=$out" "/DOUTPUT=$setup" "$root\windows\installer.nsi"
+Write-Host ("Built {0} ({1:N0} MB)" -f $setup, ((Get-Item $setup).Length / 1MB))
 
-if ($Install) { & "$out\install.ps1" }
+if ($Install) {
+    if ((Start-Process $setup /S -Wait -PassThru).ExitCode) { throw "Installing failed. Run $setup to see why." }
+    Write-Host 'Installed. Open a new terminal and run: udiff'
+}

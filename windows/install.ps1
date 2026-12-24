@@ -1,12 +1,13 @@
 <#
 .SYNOPSIS
   Installs udiff for the current user (no administrator rights needed), or removes it with -Uninstall.
+  The setup program built from installer.nsi runs this.
 #>
 # Runs in Windows PowerShell 5.1, which misreads UTF-8 without a BOM: keep this file ASCII.
 param(
     [string]$Destination = "$env:LOCALAPPDATA\Programs\udiff",
     [string]$HomeDirectory = $env:USERPROFILE,   # Where agent skills go
-    [string]$RegistryRoot = 'HKCU:',             # Overridden when testing
+    [string]$RegistryRoot = $(if ($env:UDIFF_SETUP_REGISTRY) { $env:UDIFF_SETUP_REGISTRY } else { 'HKCU:' }), # Overridden when testing
     [string]$StartMenu = "$env:APPDATA\Microsoft\Windows\Start Menu\Programs",
     [switch]$Uninstall
 )
@@ -71,9 +72,9 @@ if ($Uninstall) {
 }
 
 $source = $PSScriptRoot
-if (-not (Test-Path "$source\udiff-gui.exe")) { throw "Run this from an unpacked udiff download or dist\udiff." }
+if (-not (Test-Path "$source\udiff-gui.exe")) { throw "Run the udiff setup program instead of this script." }
 if ([IO.Path]::GetFullPath($source).TrimEnd('\') -eq [IO.Path]::GetFullPath($Destination).TrimEnd('\')) {
-    throw 'This copy of udiff is already installed. To update, run Install.cmd from a newly unpacked download.'
+    throw 'This copy of udiff is already installed. To update, run a newer setup program.'
 }
 Write-Host "Installing udiff to $Destination..."
 New-Item -ItemType Directory -Force $Destination | Out-Null
@@ -125,9 +126,10 @@ New-Item $uninstallKey -Force | Out-Null
 $details = @{
     DisplayName = "$($mu[0])diff"; DisplayVersion = "$(Get-Content "$source\VERSION")"; Publisher = 'udiff'
     DisplayIcon = "$Destination\udiff-gui.exe"; InstallLocation = $Destination
-    UninstallString = "powershell.exe -NoProfile -ExecutionPolicy Bypass -File `"$Destination\install.ps1`" -Uninstall -Destination `"$Destination`""
+    UninstallString = "`"$Destination\uninstall.exe`""; QuietUninstallString = "`"$Destination\uninstall.exe`" /S"
 }
 foreach ($name in $details.Keys) { Set-ItemProperty $uninstallKey $name $details[$name] }
+Set-ItemProperty $uninstallKey EstimatedSize ([int]((Get-ChildItem $source -Recurse -File | Measure-Object Length -Sum).Sum / 1KB)) -Type DWord
 Set-ItemProperty $uninstallKey NoModify 1 -Type DWord
 Set-ItemProperty $uninstallKey NoRepair 1 -Type DWord
 

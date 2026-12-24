@@ -31,10 +31,11 @@ You need:
 
 - Swift 6.4 or later: `winget install Swift.Toolchain` (it also needs the Visual Studio C++ build tools)
 - [Qt](https://www.qt.io/download-qt-installer) 6.8 or later with the **MinGW 64-bit** kit, plus the matching MinGW, CMake, and Ninja tools
+- [NSIS](https://nsis.sourceforge.io) 3 to build the setup program: `winget install NSIS.NSIS`
 - Git, and the [GitHub CLI](https://cli.github.com) for pull requests
 
 ```powershell
-# Build dist\udiff and dist\udiff-<version>-windows-x64.zip
+# Build dist\udiff-<version>-windows-x64-setup.exe
 .\scripts\build-windows.ps1
 
 # Also install for the current user: %LOCALAPPDATA%\Programs\udiff, PATH,
@@ -42,7 +43,7 @@ You need:
 .\scripts\build-windows.ps1 -Install
 ```
 
-To install on another PC, unzip the download and run `Install.cmd`. It needs no administrator rights or other software. The build isn't code-signed, so Windows may show a SmartScreen warning. Uninstall from **Settings > Apps**.
+To install on another PC, run the setup program there (add `/S` to install silently). It needs no administrator rights or other software. The build isn't code-signed, so Windows may show a SmartScreen warning. Uninstall from **Settings > Apps**.
 
 Differences from macOS:
 

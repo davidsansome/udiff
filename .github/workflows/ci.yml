@@ -38,7 +38,20 @@ jobs:
       - name: Build, test and package
         shell: pwsh
         run: ./scripts/build-windows.ps1 -QtDir $env:QT_ROOT_DIR -Test
+      - name: Install and uninstall
+        shell: pwsh
+        run: |
+          $dir = "$env:LOCALAPPDATA\Programs\udiff"
+          $setup = Start-Process (Get-Item dist\*-setup.exe) /S -Wait -PassThru
+          if ($setup.ExitCode) { throw "Setup failed with exit code $($setup.ExitCode)" }
+          & "$dir\udiff.exe" --version
+          if ($LASTEXITCODE) { throw 'The installed udiff does not run' }
+          # Run from a copy with _?=, so it finishes before returning and reports its real exit code.
+          Copy-Item "$dir\uninstall.exe" "$env:RUNNER_TEMP\uninstall.exe"
+          $uninstall = Start-Process "$env:RUNNER_TEMP\uninstall.exe" "/S _?=$dir" -Wait -PassThru
+          if ($uninstall.ExitCode) { throw "Uninstalling failed with exit code $($uninstall.ExitCode)" }
+          if (Test-Path $dir) { throw "Uninstalling left files in $dir" }
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: udiff-windows-x64
-          path: dist/*.zip
+          path: dist/*-setup.exe
+          archive: false # already compressed, and a zip would only get in the way
