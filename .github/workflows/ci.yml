@@ -41,16 +41,37 @@ jobs:
       - name: Install and uninstall
         shell: pwsh
         run: |
-          $dir = "$env:LOCALAPPDATA\Programs\udiff"
-          $setup = Start-Process (Get-Item dist\*-setup.exe) /S -Wait -PassThru
-          if ($setup.ExitCode) { throw "Setup failed with exit code $($setup.ExitCode)" }
-          & "$dir\udiff.exe" --version
-          if ($LASTEXITCODE) { throw 'The installed udiff does not run' }
-          # Run from a copy with _?=, so it finishes before returning and reports its real exit code.
-          Copy-Item "$dir\uninstall.exe" "$env:RUNNER_TEMP\uninstall.exe"
-          $uninstall = Start-Process "$env:RUNNER_TEMP\uninstall.exe" "/S _?=$dir" -Wait -PassThru
-          if ($uninstall.ExitCode) { throw "Uninstalling failed with exit code $($uninstall.ExitCode)" }
-          if (Test-Path $dir) { throw "Uninstalling left files in $dir" }
+          $setup = Get-Item dist\*-setup.exe
+          $mine = "$env:LOCALAPPDATA\Programs\udiff"
+          $shared = "$env:ProgramFiles\udiff"
+          $skill = "$env:USERPROFILE\.claude\skills\udiff\SKILL.md"
+          function Assert($ok, $problem) { if (-not $ok) { throw $problem } }
+          function Run($program, $arguments) {
+            $process = Start-Process $program $arguments -Wait -PassThru
+            Assert ($process.ExitCode -eq 0) "$program $arguments failed with exit code $($process.ExitCode)"
+          }
+          function Test-Install($dir, $scope) {
+            & "$dir\udiff.exe" --version
+            Assert ($LASTEXITCODE -eq 0) "udiff in $dir does not run"
+            Assert (([Environment]::GetEnvironmentVariable('Path', $scope) -split ';') -contains $dir) "$dir is not on the $scope PATH"
+            Assert (Test-Path $skill) 'The skill is missing'
+          }
+          Run $setup /S
+          Test-Install $mine User
+          # Installing for everyone replaces the user's own copy, and later updates stay there.
+          Run $setup '/ALLUSERS /S'
+          Test-Install $shared Machine
+          Assert (-not (Test-Path $mine)) 'The copy for one user is still there'
+          Run $setup /S
+          Assert (-not (Test-Path $mine)) 'Updating made a second copy'
+          # _?= makes it finish before returning. Setup's own administrator step runs it this way too.
+          Run "$shared\uninstall.exe" "/S _?=$shared"
+          for ($i = 0; $i -lt 50 -and (Test-Path $shared); $i++) { Start-Sleep -Milliseconds 200 } # its last file goes just after it exits
+          Assert (-not (Test-Path $shared)) "Uninstalling left files in $shared"
+          Assert (-not (Test-Path $skill)) 'Uninstalling left the skill'
+          foreach ($scope in 'User', 'Machine') {
+            Assert ([Environment]::GetEnvironmentVariable('Path', $scope) -notmatch 'udiff(;|$)') "udiff is still on the $scope PATH"
+          }
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           path: dist/*-setup.exe

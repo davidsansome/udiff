@@ -43,7 +43,17 @@ You need:
 .\scripts\build-windows.ps1 -Install
 ```
 
-To install on another PC, run the setup program there (add `/S` to install silently). It needs no administrator rights or other software. The build isn't code-signed, so Windows may show a SmartScreen warning. Uninstall from **Settings > Apps**.
+To install on another PC, run the setup program there. It needs no other software. The build isn't code-signed, so Windows may show a SmartScreen warning. Uninstall from **Settings > Apps**.
+
+Setup asks who to install for:
+
+| | Just me (default) | Everyone who uses this PC |
+| --- | --- | --- |
+| Folder | `%LOCALAPPDATA%\Programs\udiff` | `C:\Program Files\udiff` |
+| Needs an administrator | No | To install, update, and uninstall |
+| Agent skill | Added to your account | Added to your account only |
+
+To install silently, use `/S`, or `/ALLUSERS /S` for everyone. Setup always updates an existing copy for everyone if there is one.
 
 Differences from macOS:
 
@@ -75,7 +85,7 @@ git diff --staged | μdiff - --title "Staged"
 
 ## MCP Server Configuration
 
-On Windows, use `"command": "C:\\Users\\<you>\\AppData\\Local\\Programs\\udiff\\udiff.exe"` in the examples below.
+On Windows, use `"command": "C:\\Users\\<you>\\AppData\\Local\\Programs\\udiff\\udiff.exe"` in the examples below (or `"C:\\Program Files\\udiff\\udiff.exe"` if installed for everyone).
 
 Add μdiff as a stdio MCP server in Antigravity or Claude Code (keeping the `mcpServers` key ASCII as `"udiff"` for tool-name compatibility).
 

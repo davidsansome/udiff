@@ -1,27 +1,38 @@
 <#
 .SYNOPSIS
-  Installs udiff for the current user (no administrator rights needed), or removes it with -Uninstall.
+  Installs udiff for the current user, or removes it with -Uninstall.
+  With -AllUsers it does that for everyone, which needs an administrator.
   The setup program built from installer.nsi runs this.
 #>
 # Runs in Windows PowerShell 5.1, which misreads UTF-8 without a BOM: keep this file ASCII.
 param(
-    [string]$Destination = "$env:LOCALAPPDATA\Programs\udiff",
+    [switch]$AllUsers,                           # Needs an administrator
+    [ValidateSet('App', 'Skills')][string]$Part = 'App', # Agent skills always belong to one user
+    [string]$Destination = $(if ($AllUsers) { "$env:ProgramFiles\udiff" } else { "$env:LOCALAPPDATA\Programs\udiff" }),
     [string]$HomeDirectory = $env:USERPROFILE,   # Where agent skills go
-    [string]$RegistryRoot = $(if ($env:UDIFF_SETUP_REGISTRY) { $env:UDIFF_SETUP_REGISTRY } else { 'HKCU:' }), # Overridden when testing
-    [string]$StartMenu = "$env:APPDATA\Microsoft\Windows\Start Menu\Programs",
-    [switch]$Uninstall
+    [string]$RegistryRoot,                       # Overridden when testing, as is the next one
+    [string]$StartMenu = "$(if ($AllUsers) { $env:ProgramData } else { $env:APPDATA })\Microsoft\Windows\Start Menu\Programs",
+    [switch]$Uninstall,
+    [int]$FinishAfter                            # The uninstaller's process, if it runs from $Destination
 )
 $ErrorActionPreference = 'Stop'
+if (-not $RegistryRoot) {
+    # Never let the environment redirect an administrator.
+    $isAdmin = ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
+    $RegistryRoot = if ($env:UDIFF_SETUP_REGISTRY -like 'HKCU:\Software\?*' -and -not $isAdmin) { "$env:UDIFF_SETUP_REGISTRY$(if ($AllUsers) { '\Machine' })" }
+        elseif ($AllUsers) { 'HKLM:' } else { 'HKCU:' }
+}
+$environment = if ($AllUsers) { "$RegistryRoot\SYSTEM\CurrentControlSet\Control\Session Manager\Environment" } else { "$RegistryRoot\Environment" }
 $mu = [char]0x3BC, [char]0xB5   # Greek letter mu, and the micro sign many keyboards type
 $skills = "$HomeDirectory\.claude\skills\udiff", "$HomeDirectory\.gemini\config\skills\udiff"
 $shortcut = "$StartMenu\$($mu[0])diff.lnk"
 $classes = "$RegistryRoot\Software\Classes"
 $uninstallKey = "$RegistryRoot\Software\Microsoft\Windows\CurrentVersion\Uninstall\udiff"
 
-function Set-UserPath([bool]$Include) {
+function Set-SearchPath([bool]$Include) {
     # Edited raw so entries such as %USERPROFILE%\bin stay unexpanded.
-    if (-not (Test-Path "$RegistryRoot\Environment")) { New-Item "$RegistryRoot\Environment" -Force | Out-Null }
-    $key = Get-Item "$RegistryRoot\Environment"
+    if (-not (Test-Path $environment)) { New-Item $environment -Force | Out-Null }
+    $key = Get-Item $environment
     $old = [string]$key.GetValue('Path', '', 'DoNotExpandEnvironmentNames')
     $kind = if ($key.GetValueNames() -contains 'Path') { $key.GetValueKind('Path') } else { 'ExpandString' }
     $entries = @($old -split ';' | Where-Object { $_ -and $_.TrimEnd('\') -ne $Destination.TrimEnd('\') })
@@ -29,9 +40,9 @@ function Set-UserPath([bool]$Include) {
     if ($Include) { $entries += $Destination }
     $new = $entries -join ';'
     if ($new -eq $old) { return }
-    Set-ItemProperty "$RegistryRoot\Environment" Path $new -Type $kind
+    Set-ItemProperty $environment Path $new -Type $kind
     # Setting any variable this way tells running programs to reload the environment.
-    [Environment]::SetEnvironmentVariable('UDIFF_INSTALL_REFRESH', $null, 'User')
+    [Environment]::SetEnvironmentVariable('UDIFF_INSTALL_REFRESH', $null, 'User') # harmless, and works for everyone's too
 }
 
 function Remove-Aside([string]$Path) {
@@ -53,13 +64,29 @@ function Remove-Leftovers {
         Remove-Item -Force -ErrorAction SilentlyContinue
 }
 
+function Update-Skills {
+    foreach ($dir in $skills) {
+        if ($Uninstall) {
+            Remove-Item -LiteralPath "$dir\SKILL.md" -ErrorAction SilentlyContinue
+            if ((Test-Path $dir) -and -not (Get-ChildItem $dir -Force)) { Remove-Item $dir }
+        } else {
+            New-Item -ItemType Directory -Force $dir | Out-Null
+            Copy-Item "$PSScriptRoot\SKILL.md" "$dir\SKILL.md"
+        }
+    }
+}
+
+if ($Part -eq 'Skills') { Update-Skills; return }
+
 if ($Uninstall) {
-    if (-not (Test-Path "$Destination\udiff.exe") -or -not (Test-Path "$Destination\installed-files.txt")) { throw "udiff is not installed in $Destination" }
-    Set-UserPath $false
+    # If someone already deleted the whole folder, there's still the rest to clean up.
+    $hasFiles = Test-Path $Destination
+    if ($hasFiles -and (-not (Test-Path "$Destination\udiff.exe") -or -not (Test-Path "$Destination\installed-files.txt"))) { throw "udiff is not installed in $Destination" }
+    Set-SearchPath $false
     foreach ($ext in '.diff', '.patch') { Remove-ItemProperty "$classes\$ext\OpenWithProgids" 'udiff.patch' -ErrorAction SilentlyContinue }
     foreach ($key in "$classes\udiff.patch", $uninstallKey) { if (Test-Path $key) { Remove-Item $key -Recurse } }
-    foreach ($file in @($shortcut) + ($skills | ForEach-Object { "$_\SKILL.md" })) { Remove-Item -LiteralPath $file -ErrorAction SilentlyContinue }
-    foreach ($dir in $skills) { if ((Test-Path $dir) -and -not (Get-ChildItem $dir -Force)) { Remove-Item $dir } }
+    Remove-Item -LiteralPath $shortcut -ErrorAction SilentlyContinue
+    if (-not $hasFiles) { return }
     # Only files this installer put there, in case the folder holds anything else.
     foreach ($name in Read-InstalledFiles) { Remove-Aside "$Destination\$name" }
     Remove-Item "$Destination\installed-files.txt"
@@ -67,6 +94,20 @@ if ($Uninstall) {
     Get-ChildItem $Destination -Recurse -Directory | Sort-Object { $_.FullName.Length } -Descending |
         Where-Object { -not (Get-ChildItem $_.FullName -Force) } | Remove-Item
     if (-not (Get-ChildItem $Destination -Force)) { Remove-Item $Destination -ErrorAction SilentlyContinue }
+    if ($FinishAfter) {
+        # The path goes in encoded, so nothing in it can be read as code. Directory.Delete only removes an empty folder.
+        $folder = [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($Destination.TrimEnd('\')))
+        $finish = @"
+`$folder = [Text.Encoding]::Unicode.GetString([Convert]::FromBase64String('$folder'))
+Wait-Process -Id $FinishAfter -ErrorAction SilentlyContinue
+foreach (`$try in 1..25) {
+    try { [IO.File]::Delete("`$folder\uninstall.exe"); break } catch { Start-Sleep -Milliseconds 200 }
+}
+[IO.Directory]::Delete(`$folder)
+"@
+        $encoded = [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($finish))
+        Start-Process "$PSHOME\powershell.exe" "-NoProfile -EncodedCommand $encoded" -WindowStyle Hidden -WorkingDirectory $env:SystemRoot
+    }
     Write-Host 'udiff has been removed. Saved reviews were kept.'
     return
 }
@@ -99,17 +140,13 @@ $installed = @($installed) + $aliases
 $previous | Where-Object { $_ -and $installed -notcontains $_ } | ForEach-Object { Remove-Aside "$Destination\$_" }
 $installed | Set-Content "$Destination\installed-files.txt" -Encoding UTF8
 
-foreach ($dir in $skills) {
-    New-Item -ItemType Directory -Force $dir | Out-Null
-    Copy-Item "$source\SKILL.md" "$dir\SKILL.md"
-}
-Set-UserPath $true
+Set-SearchPath $true
 
 # The shortcut API can't save a name containing mu, so rename it afterwards.
 New-Item -ItemType Directory -Force $StartMenu | Out-Null
 $link = (New-Object -ComObject WScript.Shell).CreateShortcut("$StartMenu\udiff-setup.lnk")
 $link.TargetPath = "$Destination\udiff-gui.exe"
-$link.WorkingDirectory = $HomeDirectory
+$link.WorkingDirectory = if ($AllUsers) { '%USERPROFILE%' } else { $HomeDirectory }
 $link.Save()
 Move-Item -LiteralPath "$StartMenu\udiff-setup.lnk" $shortcut -Force
 
