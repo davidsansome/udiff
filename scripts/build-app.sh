@@ -152,9 +152,15 @@ PY
   mv -f "$TMP_LINK" "$HOME/.local/bin/udiff"
 
   echo "Installing agent skill for Antigravity & Claude Code..."
-  mkdir -p "$HOME/.gemini/config/skills/udiff" "$HOME/.claude/skills/udiff"
-  cp "$ROOT_DIR/skills/udiff/SKILL.md" "$HOME/.gemini/config/skills/udiff/SKILL.md"
-  cp "$ROOT_DIR/skills/udiff/SKILL.md" "$HOME/.claude/skills/udiff/SKILL.md"
+  for SKILL_DIR in "$HOME/.gemini/config/skills/udiff" "$HOME/.claude/skills/udiff"; do
+    # A linked skill is managed somewhere else, such as a dotfiles repo, so don't overwrite it.
+    if [ -L "$SKILL_DIR" ] || [ -L "$SKILL_DIR/SKILL.md" ]; then
+      echo "Skipping $SKILL_DIR: it's a link"
+      continue
+    fi
+    mkdir -p "$SKILL_DIR"
+    cp "$ROOT_DIR/skills/udiff/SKILL.md" "$SKILL_DIR/SKILL.md"
+  done
 
   echo "Installed!"
 fi
